@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Upload,
@@ -11,14 +11,24 @@ import {
   Crosshair,
   CheckCircle2,
   Eye,
+  ChevronLeft,
+  ChevronRight,
+  Hand,
+  X,
 } from 'lucide-react';
 import { preloadPoseLandmarker } from '../utils/poseEngine';
+import { preloadHandLandmarker, classifyStudioGesture } from '../utils/handEngine';
 import { PoseLandmarkOneEuroFilter } from '../utils/oneEuroFilter';
 import {
   drawWarpedGarment,
   drawForegroundBodyOcclusion,
   updatePersonMaskCanvas,
 } from '../utils/clothWarper';
+import {
+  GARMENT_COLORWAYS,
+  applyGarmentColorway,
+  getColorwayMeta,
+} from '../utils/garmentColorizer';
 
 const FIT_PRESETS = [
   { id: 'fitted', label: 'Fitted', w: 0.94, h: 0.95, hipRatio: 0.92 },
@@ -32,6 +42,7 @@ const lerp = (a, b, t) => a + (b - a) * t;
 export default function TryOnStudioScreen({
   stream,
   wardrobe,
+  queueTees = [],
   activeTeeId,
   onSelectTee,
   onCaptureSnapshot,
@@ -42,8 +53,16 @@ export default function TryOnStudioScreen({
   const canvasRef = useRef(null);
 
   const activeTee = wardrobe.find((t) => t.id === activeTeeId) || wardrobe[0];
+  const isCustomQueue = queueTees.length > 0;
+  const stripTees = isCustomQueue ? queueTees : wardrobe;
+  const activeStripIndex = stripTees.findIndex((t) => t.id === activeTee?.id);
+
+  // Preserve micro-adjust sliders & fit preset per tee across instant switches
+  const perTeeSettingsRef = useRef({});
 
   const [fitPresetId, setFitPresetId] = useState(activeTee?.defaultFit || 'regular');
+  const [colorwayId, setColorwayId] = useState('original');
+  const [customHue, setCustomHue] = useState(0); // -180 to +180 degrees
   const [viewMode, setViewMode] = useState('auto'); // 'auto' | 'front' | 'back'
   const [widthScale, setWidthScale] = useState(1.0);
   const [lengthScale, setLengthScale] = useState(1.0);
@@ -64,6 +83,33 @@ export default function TryOnStudioScreen({
   const [autoLightMatch, setAutoLightMatch] = useState(true);
   const [enableWrinklePhysics, setEnableWrinklePhysics] = useState(true);
   const [isComparing, setIsComparing] = useState(false);
+
+  // Hands-free Gesture Controls state (default ON)
+  const [gesturesEnabled, setGesturesEnabled] = useState(true);
+  const [gestureHud, setGestureHud] = useState(null); // { type, label, progress } | null
+  const [captureCountdown, setCaptureCountdown] = useState(null); // 3 | 2 | 1 | null
+  const [showGestureManual, setShowGestureManual] = useState(() => {
+    try {
+      return localStorage.getItem('fitdrop_gesture_manual_v2') !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const handleDismissGestureManual = useCallback(() => {
+    setShowGestureManual(false);
+    try {
+      localStorage.setItem('fitdrop_gesture_manual_v2', '1');
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
+  const captureCountdownRef = useRef(null);
+  const countdownTimerRef = useRef(null);
+  const gestureActionsRef = useRef({
+    stepQueue: () => {},
+    cycleColor: () => {},
+    startCountdown: () => {},
+  });
 
   // Calibration baseline ref (stores averaged body proportions + feminine/masculine silhouette score)
   const calibrationRef = useRef({
@@ -100,6 +146,7 @@ export default function TryOnStudioScreen({
     enableWrinklePhysics: true,
     bodyProfileMode: 'auto',
     isComparing: false,
+    gesturesEnabled: true,
   });
 
   useEffect(() => {
@@ -115,6 +162,7 @@ export default function TryOnStudioScreen({
       enableWrinklePhysics,
       bodyProfileMode,
       isComparing,
+      gesturesEnabled,
     };
   }, [
     fitPresetId,
@@ -128,9 +176,18 @@ export default function TryOnStudioScreen({
     enableWrinklePhysics,
     bodyProfileMode,
     isComparing,
+    gesturesEnabled,
   ]);
 
   // Pre-loaded Image objects for all reconstructed 360° angles of the active tee
+  // rawGarmentImgsRef holds untouched originals; frontImgRef..rightSideImgRef hold the active colorway textures
+  const rawGarmentImgsRef = useRef({
+    front: null,
+    back: null,
+    leftSide: null,
+    rightSide: null,
+  });
+  const [garmentImgsVersion, setGarmentImgsVersion] = useState(0);
   const frontImgRef = useRef(null);
   const backImgRef = useRef(null);
   const leftSideImgRef = useRef(null);
@@ -138,25 +195,42 @@ export default function TryOnStudioScreen({
 
   useEffect(() => {
     if (!activeTee) return;
+    let cancelled = false;
 
-    const loadInto = (url, ref) => {
+    const loadInto = (url, key) => {
       if (!url) {
-        ref.current = null;
+        rawGarmentImgsRef.current[key] = null;
+        setGarmentImgsVersion((v) => v + 1);
         return;
       }
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
-        ref.current = img;
+        if (cancelled) return;
+        rawGarmentImgsRef.current[key] = img;
+        setGarmentImgsVersion((v) => v + 1);
       };
       img.src = url;
     };
 
-    loadInto(activeTee.frontUrl, frontImgRef);
-    loadInto(activeTee.backUrl, backImgRef);
-    loadInto(activeTee.leftSideUrl, leftSideImgRef);
-    loadInto(activeTee.rightSideUrl, rightSideImgRef);
+    loadInto(activeTee.frontUrl, 'front');
+    loadInto(activeTee.backUrl, 'back');
+    loadInto(activeTee.leftSideUrl, 'leftSide');
+    loadInto(activeTee.rightSideUrl, 'rightSide');
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeTee]);
+
+  // Apply Color Variant / Custom Hue strictly to the offscreen garment textures (never touches webcam feed)
+  useEffect(() => {
+    const raw = rawGarmentImgsRef.current;
+    frontImgRef.current = applyGarmentColorway(raw.front, colorwayId, customHue);
+    backImgRef.current = applyGarmentColorway(raw.back, colorwayId, customHue);
+    leftSideImgRef.current = applyGarmentColorway(raw.leftSide, colorwayId, customHue);
+    rightSideImgRef.current = applyGarmentColorway(raw.rightSide, colorwayId, customHue);
+  }, [colorwayId, customHue, garmentImgsVersion]);
 
   // Brief 2-second initial framing guide
   useEffect(() => {
@@ -169,8 +243,17 @@ export default function TryOnStudioScreen({
     let rafId = null;
     let cancelled = false;
     let landmarker = null;
+    let handLandmarker = null;
     let lastVideoTime = -1;
     let lastTimestampMs = 0;
+    let lastHandTimestampMs = 0;
+    let gestureFrameCounter = 0;
+    let latestHandResult = null;
+    let gestureHoldType = null;
+    let gestureHoldStart = 0;
+    let gestureCooldownUntil = 0;
+    let lastGestureUiPush = 0;
+    let gestureUiActive = false;
     let frameCount = 0;
     let avgFrameMs = 20;
     let lastFrameStart = performance.now();
@@ -222,6 +305,12 @@ export default function TryOnStudioScreen({
     preloadPoseLandmarker()
       .then((instance) => {
         if (!cancelled) landmarker = instance;
+      })
+      .catch(() => {});
+
+    preloadHandLandmarker()
+      .then((instance) => {
+        if (!cancelled) handLandmarker = instance;
       })
       .catch(() => {});
 
@@ -287,6 +376,75 @@ export default function TryOnStudioScreen({
           }
         } catch (detectErr) {
           console.warn('Pose frame warning:', detectErr);
+        }
+
+        // 2b. Throttled Hands-Free Gesture Detection (every 3rd frame so live try-on stays lag-free)
+        if (controlsRef.current.gesturesEnabled && captureCountdownRef.current === null) {
+          gestureFrameCounter++;
+          if (handLandmarker && gestureFrameCounter % 3 === 0) {
+            try {
+              const handTs = Math.max(nowMs, lastHandTimestampMs + 1);
+              lastHandTimestampMs = handTs;
+              latestHandResult = handLandmarker.detectForVideo(video, handTs);
+            } catch {
+              // Ignore occasional MediaPipe hand frame hiccups
+            }
+          }
+
+          if (nowMs >= gestureCooldownUntil) {
+            const detectedGesture = classifyStudioGesture(latestHandResult, poseLandmarks);
+            if (detectedGesture) {
+              if (gestureHoldType !== detectedGesture.type) {
+                gestureHoldType = detectedGesture.type;
+                gestureHoldStart = nowMs;
+              }
+              const elapsed = nowMs - gestureHoldStart;
+              const progress = Math.min(1, elapsed / detectedGesture.holdMs);
+
+              if (progress >= 1) {
+                gestureCooldownUntil = nowMs + 1500; // 1.5s cooldown
+                gestureHoldType = null;
+                gestureHoldStart = 0;
+                if (gestureUiActive) {
+                  gestureUiActive = false;
+                  setGestureHud(null);
+                }
+                if (detectedGesture.type === 'next') {
+                  gestureActionsRef.current.stepQueue(1);
+                } else if (detectedGesture.type === 'prev') {
+                  gestureActionsRef.current.stepQueue(-1);
+                } else if (detectedGesture.type === 'color') {
+                  gestureActionsRef.current.cycleColor();
+                } else if (detectedGesture.type === 'peace') {
+                  gestureActionsRef.current.startCountdown();
+                }
+              } else if (nowMs - lastGestureUiPush >= 45) {
+                lastGestureUiPush = nowMs;
+                gestureUiActive = true;
+                setGestureHud({
+                  type: detectedGesture.type,
+                  label: detectedGesture.label,
+                  progress,
+                });
+              }
+            } else {
+              gestureHoldType = null;
+              gestureHoldStart = 0;
+              if (gestureUiActive) {
+                gestureUiActive = false;
+                setGestureHud(null);
+              }
+            }
+          } else if (gestureUiActive) {
+            gestureHoldType = null;
+            gestureUiActive = false;
+            setGestureHud(null);
+          }
+        } else if (gestureUiActive || gestureHoldType) {
+          gestureHoldType = null;
+          gestureHoldStart = 0;
+          gestureUiActive = false;
+          setGestureHud(null);
         }
       }
 
@@ -1052,18 +1210,115 @@ export default function TryOnStudioScreen({
     };
   }, [stream]);
 
+  // Instant tee switcher: keeps body calibration locked and preserves micro-adjust sliders per tee
+  const handleSwitchTee = useCallback(
+    (nextTeeId) => {
+      if (!nextTeeId || nextTeeId === activeTee?.id) return;
+
+      if (activeTee?.id) {
+        perTeeSettingsRef.current[activeTee.id] = {
+          fitPresetId,
+          colorwayId,
+          customHue,
+          widthScale,
+          lengthScale,
+          collarOffset,
+          brightness,
+          blendAlpha,
+        };
+      }
+
+      const nextTee = wardrobe.find((t) => t.id === nextTeeId);
+      const saved = perTeeSettingsRef.current[nextTeeId];
+      if (saved) {
+        setFitPresetId(saved.fitPresetId);
+        setColorwayId(saved.colorwayId || 'original');
+        setCustomHue(saved.customHue || 0);
+        setWidthScale(saved.widthScale);
+        setLengthScale(saved.lengthScale);
+        setCollarOffset(saved.collarOffset);
+        setBrightness(saved.brightness);
+        setBlendAlpha(saved.blendAlpha);
+      } else {
+        setFitPresetId(nextTee?.defaultFit || 'regular');
+        setColorwayId('original');
+        setCustomHue(0);
+        setWidthScale(1.0);
+        setLengthScale(1.0);
+        setCollarOffset(0);
+        setBrightness(100);
+        setBlendAlpha(100);
+      }
+
+      onSelectTee(nextTeeId);
+    },
+    [
+      activeTee,
+      fitPresetId,
+      colorwayId,
+      customHue,
+      widthScale,
+      lengthScale,
+      collarOffset,
+      brightness,
+      blendAlpha,
+      wardrobe,
+      onSelectTee,
+    ]
+  );
+
+  const handleStepQueue = useCallback(
+    (delta) => {
+      if (stripTees.length <= 1) return;
+      const currentIdx = activeStripIndex >= 0 ? activeStripIndex : 0;
+      const nextIdx = (currentIdx + delta + stripTees.length) % stripTees.length;
+      handleSwitchTee(stripTees[nextIdx].id);
+    },
+    [stripTees, activeStripIndex, handleSwitchTee]
+  );
+
+  // Keyboard Left/Right arrow navigation through the live Queue Strip
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (
+        e.target &&
+        (e.target.tagName === 'INPUT' ||
+          e.target.tagName === 'TEXTAREA' ||
+          e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepQueue(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepQueue(1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleStepQueue]);
+
   const handleResetAdjustments = () => {
     setWidthScale(1.0);
     setLengthScale(1.0);
     setCollarOffset(0);
     setBrightness(100);
     setBlendAlpha(100);
-    setFitPresetId('regular');
+    setFitPresetId(activeTee?.defaultFit || 'regular');
+    setColorwayId('original');
+    setCustomHue(0);
     setViewMode('auto');
     setBodyProfileMode('auto');
+    if (activeTee?.id) {
+      delete perTeeSettingsRef.current[activeTee.id];
+    }
   };
 
-  const handleCaptureClick = () => {
+  const activeColorwayMeta = getColorwayMeta(colorwayId, customHue);
+
+  const handleCaptureClick = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dataUrl = canvas.toDataURL('image/png');
@@ -1072,12 +1327,70 @@ export default function TryOnStudioScreen({
       imageUrl: dataUrl,
       teeName: activeTee?.name || 'Custom Tee',
       fitLabel: activeFit.label.toUpperCase(),
+      colorwayLabel: activeColorwayMeta.label.toUpperCase(),
+      colorwaySwatch: activeColorwayMeta.swatch,
       viewLabel:
         viewMode === 'auto'
           ? detectedSide.toUpperCase()
           : viewMode.toUpperCase(),
     });
-  };
+  }, [
+    fitPresetId,
+    activeTee,
+    activeColorwayMeta,
+    viewMode,
+    detectedSide,
+    onCaptureSnapshot,
+  ]);
+
+  // 3-2-1 Acid-Lime Countdown for hands-free Peace Sign Look Card capture
+  const startCaptureCountdown = useCallback(() => {
+    if (captureCountdownRef.current !== null) return;
+    captureCountdownRef.current = 3;
+    setCaptureCountdown(3);
+
+    const tick = (remaining) => {
+      if (remaining <= 0) {
+        captureCountdownRef.current = null;
+        setCaptureCountdown(null);
+        countdownTimerRef.current = null;
+        handleCaptureClick();
+        return;
+      }
+      captureCountdownRef.current = remaining;
+      setCaptureCountdown(remaining);
+      countdownTimerRef.current = setTimeout(() => tick(remaining - 1), 1000);
+    };
+
+    countdownTimerRef.current = setTimeout(() => tick(2), 1000);
+  }, [handleCaptureClick]);
+
+  const handleCycleColorway = useCallback(() => {
+    setColorwayId((prev) => {
+      const idx = GARMENT_COLORWAYS.findIndex((c) => c.id === prev);
+      const next = GARMENT_COLORWAYS[(idx + 1) % GARMENT_COLORWAYS.length];
+      return next.id;
+    });
+    setCustomHue(0);
+  }, []);
+
+  // Keep gesture callback ref synced with latest React callbacks
+  useEffect(() => {
+    gestureActionsRef.current = {
+      stepQueue: handleStepQueue,
+      cycleColor: handleCycleColorway,
+      startCountdown: startCaptureCountdown,
+    };
+  }, [handleStepQueue, handleCycleColorway, startCaptureCountdown]);
+
+  // Clean up countdown timer on unmount
+  useEffect(() => {
+    return () => {
+      if (countdownTimerRef.current) {
+        clearTimeout(countdownTimerRef.current);
+      }
+    };
+  }, []);
 
   const showTorsoGuide = showInitialGuide || !isTracking;
 
@@ -1141,8 +1454,39 @@ export default function TryOnStudioScreen({
           )}
         </div>
 
-        {/* Top-Right Active Tee Pill + Hold-to-Compare Original */}
+        {/* Top-Right Active Tee Pill + Gesture Toggle + Hold-to-Compare Original */}
         <div className="absolute right-5 top-5 z-20 flex items-center gap-2.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setGesturesEnabled((prev) => {
+                  const next = !prev;
+                  if (!next) setGestureHud(null);
+                  return next;
+                });
+              }}
+              className={`glass-hud flex items-center gap-1.5 rounded-xl px-3 py-2 font-mono-hud text-[10px] uppercase tracking-wider transition-colors cursor-pointer select-none ${
+                gesturesEnabled
+                  ? 'border-[#CCFF00]/50 text-[#CCFF00]'
+                  : 'text-[#8E8E93] hover:text-[#F5F5F7]'
+              }`}
+              title="Toggle hands-free gesture controls"
+            >
+              <Hand className="h-3.5 w-3.5" />
+              <span>GESTURES: {gesturesEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowGestureManual(true)}
+              className="glass-hud flex h-[34px] w-[30px] items-center justify-center rounded-xl font-mono-hud text-[11px] font-bold text-[#8E8E93] hover:border-[#CCFF00]/50 hover:text-[#CCFF00] transition-colors cursor-pointer select-none"
+              title="Open Gesture Guide"
+              aria-label="Open Gesture Guide"
+            >
+              ?
+            </button>
+          </div>
+
           <button
             onMouseDown={() => setIsComparing(true)}
             onMouseUp={() => setIsComparing(false)}
@@ -1192,6 +1536,143 @@ export default function TryOnStudioScreen({
             </svg>
             <div className="glass-hud mt-3 rounded-full px-5 py-2 font-mono-hud text-xs uppercase tracking-[0.14em] text-[#F5F5F7]">
               Step back so your shoulders and waist are visible.
+            </div>
+          </div>
+        )}
+
+        {/* Hands-Free Gesture Hold Circular Progress Ring */}
+        {gestureHud && captureCountdown === null && (
+          <div className="pointer-events-none absolute top-20 left-1/2 z-30 -translate-x-1/2">
+            <div className="glass-hud flex items-center gap-3 rounded-2xl border-[#CCFF00]/50 px-4 py-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.65)]">
+              <div className="relative flex h-11 w-11 items-center justify-center">
+                <svg className="h-11 w-11 -rotate-90" viewBox="0 0 44 44">
+                  <circle
+                    cx="22"
+                    cy="22"
+                    r="18"
+                    fill="none"
+                    stroke="#26262A"
+                    strokeWidth="3.5"
+                  />
+                  <circle
+                    cx="22"
+                    cy="22"
+                    r="18"
+                    fill="none"
+                    stroke="#CCFF00"
+                    strokeWidth="3.5"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 18}
+                    strokeDashoffset={2 * Math.PI * 18 * (1 - gestureHud.progress)}
+                  />
+                </svg>
+                <span className="absolute text-base leading-none">
+                  {gestureHud.type === 'peace'
+                    ? '✌️'
+                    : gestureHud.type === 'color'
+                    ? '👍'
+                    : '✋'}
+                </span>
+              </div>
+              <div className="flex flex-col pr-1">
+                <span className="font-mono-hud text-[10px] font-bold uppercase tracking-[0.14em] text-[#CCFF00]">
+                  {gestureHud.label}
+                </span>
+                <span className="font-mono-hud text-[9px] uppercase tracking-wider text-[#8E8E93]">
+                  HOLD STEADY • {Math.round(gestureHud.progress * 100)}%
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 3-2-1 Acid-Lime Look Card Capture Countdown Overlay */}
+        {captureCountdown !== null && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/25">
+            <div className="flex h-36 w-36 items-center justify-center rounded-full border-4 border-[#CCFF00] bg-[#0B0B0C]/85 shadow-[0_0_50px_rgba(204,255,0,0.45)] backdrop-blur-md">
+              <span className="font-display text-7xl font-bold text-[#CCFF00] leading-none">
+                {captureCountdown}
+              </span>
+            </div>
+            <div className="glass-hud mt-4 rounded-full border-[#CCFF00]/50 px-5 py-2 font-mono-hud text-xs font-semibold uppercase tracking-[0.18em] text-[#CCFF00]">
+              HOLD YOUR POSE • CAPTURING LOOK CARD
+            </div>
+          </div>
+        )}
+
+        {/* Bottom-Left Minimal Floating Gesture Guide Pill */}
+        {gesturesEnabled && (
+          <div className="pointer-events-none absolute bottom-20 left-5 xl:bottom-5 z-20 flex">
+            <div className="glass-hud flex items-center gap-2 rounded-xl px-3 py-1.5 font-mono-hud text-[10px] tracking-wider text-[#F5F5F7]/90">
+              <span>✋ Palm: Switch Tee</span>
+              <span className="text-[#52525B]">•</span>
+              <span>👍 Hold: Color</span>
+              <span className="text-[#52525B]">•</span>
+              <span>✌️ Hold: 3s Capture</span>
+            </div>
+          </div>
+        )}
+
+        {/* Bottom-Center Live Queue Strip (Instant Tee Switching, Calibration Stays Locked) */}
+        {stripTees.length > 1 && (
+          <div className="absolute bottom-5 left-1/2 z-20 -translate-x-1/2 max-w-[92%]">
+            <div className="glass-hud flex items-center gap-2 rounded-2xl px-2.5 py-2 shadow-[0_10px_32px_rgba(0,0,0,0.65)]">
+              <button
+                type="button"
+                onClick={() => handleStepQueue(-1)}
+                className="flex h-10 w-9 shrink-0 items-center justify-center rounded-xl border border-[#26262A] bg-[#0B0B0C]/80 text-[#F5F5F7] hover:border-[#CCFF00]/70 hover:text-[#CCFF00] transition-colors cursor-pointer"
+                title="Previous T-shirt (←)"
+                aria-label="Previous T-shirt"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+
+              <div className="flex items-center gap-2 overflow-x-auto px-1 py-0.5">
+                {stripTees.map((tee, idx) => {
+                  const isActive = tee.id === activeTee?.id;
+                  return (
+                    <button
+                      key={tee.id}
+                      type="button"
+                      onClick={() => handleSwitchTee(tee.id)}
+                      className={`group relative flex h-12 w-11 shrink-0 items-center justify-center rounded-xl border p-1 transition-all cursor-pointer ${
+                        isActive
+                          ? 'border-[#CCFF00] bg-[#CCFF00]/15 ring-2 ring-[#CCFF00]/40 scale-[1.04]'
+                          : 'border-[#26262A] bg-[#0B0B0C]/85 hover:border-[#F5F5F7]/40'
+                      }`}
+                      title={`${idx + 1}. ${tee.name}`}
+                    >
+                      <img
+                        src={tee.frontUrl}
+                        alt={tee.name}
+                        className="h-full w-full object-contain"
+                      />
+                      {isActive && (
+                        <span className="absolute -bottom-1 left-1/2 h-1 w-4 -translate-x-1/2 rounded-full bg-[#CCFF00]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleStepQueue(1)}
+                className="flex h-10 w-9 shrink-0 items-center justify-center rounded-xl border border-[#26262A] bg-[#0B0B0C]/80 text-[#F5F5F7] hover:border-[#CCFF00]/70 hover:text-[#CCFF00] transition-colors cursor-pointer"
+                title="Next T-shirt (→)"
+                aria-label="Next T-shirt"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+
+              <div className="hidden sm:flex shrink-0 flex-col border-l border-[#26262A] pl-2.5 pr-1">
+                <span className="font-mono-hud text-[9px] font-semibold uppercase tracking-[0.14em] text-[#CCFF00]">
+                  {isCustomQueue ? 'QUEUE' : 'WARDROBE'}
+                </span>
+                <span className="font-mono-hud text-[10px] text-[#F5F5F7]">
+                  {activeStripIndex >= 0 ? activeStripIndex + 1 : 1} / {stripTees.length}
+                </span>
+              </div>
             </div>
           </div>
         )}
@@ -1327,6 +1808,84 @@ export default function TryOnStudioScreen({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* 1b. Color Variant Swatches + Custom Hue */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <p className="font-mono-hud text-[10px] uppercase tracking-[0.16em] text-[#8E8E93]">
+                COLOR VARIANT
+              </p>
+              <span className="font-mono-hud text-[10px] uppercase text-[#CCFF00] truncate max-w-[140px]">
+                {activeColorwayMeta.label}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {GARMENT_COLORWAYS.map((cw) => {
+                const isSelected =
+                  cw.id === 'original'
+                    ? colorwayId === 'original' && customHue === 0
+                    : colorwayId === cw.id;
+                return (
+                  <button
+                    key={cw.id}
+                    type="button"
+                    onClick={() => {
+                      setColorwayId(cw.id);
+                      if (cw.id === 'original') {
+                        setCustomHue(0);
+                      }
+                    }}
+                    className={`flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-left transition-all cursor-pointer ${
+                      isSelected
+                        ? 'border-[#CCFF00] bg-[#CCFF00]/12 text-[#CCFF00]'
+                        : 'border-[#26262A] bg-[#0B0B0C] text-[#F5F5F7] hover:border-[#52525B]'
+                    }`}
+                    title={cw.id === 'original' ? 'Reset to original garment color' : cw.label}
+                  >
+                    {cw.swatch ? (
+                      <span
+                        className={`h-3.5 w-3.5 shrink-0 rounded-full border ${
+                          isSelected ? 'border-[#CCFF00] ring-1 ring-[#CCFF00]/60' : 'border-white/25'
+                        }`}
+                        style={{ backgroundColor: cw.swatch }}
+                      />
+                    ) : (
+                      <span
+                        className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border ${
+                          isSelected ? 'border-[#CCFF00] text-[#CCFF00]' : 'border-[#52525B] text-[#8E8E93]'
+                        }`}
+                      >
+                        <RotateCcw className="h-2 w-2" />
+                      </span>
+                    )}
+                    <span className="truncate font-mono-hud text-[9px] font-semibold uppercase tracking-wide">
+                      {cw.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Subtle Custom Hue Slider */}
+            <div className="mt-2.5 rounded-xl border border-[#26262A] bg-[#0B0B0C] px-3 py-2">
+              <div className="flex items-center justify-between text-[11px] mb-1.5">
+                <span className="text-[#8E8E93]">Custom Hue</span>
+                <span className="font-mono-hud text-[10px] text-[#CCFF00]">
+                  {customHue > 0 ? `+${customHue}°` : `${customHue}°`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min="-180"
+                max="180"
+                step="1"
+                value={customHue}
+                onChange={(e) => setCustomHue(parseInt(e.target.value, 10))}
+                className="studio-slider"
+              />
             </div>
           </div>
 
@@ -1476,10 +2035,7 @@ export default function TryOnStudioScreen({
                 return (
                   <button
                     key={tee.id}
-                    onClick={() => {
-                      onSelectTee(tee.id);
-                      if (tee.defaultFit) setFitPresetId(tee.defaultFit);
-                    }}
+                    onClick={() => handleSwitchTee(tee.id)}
                     className={`group flex flex-col items-center rounded-xl border p-1.5 transition-all cursor-pointer ${
                       isSelected
                         ? 'border-[#CCFF00] bg-[#CCFF00]/10'
@@ -1526,6 +2082,89 @@ export default function TryOnStudioScreen({
           </button>
         </div>
       </aside>
+
+      {/* First-Time Hands-Free Gesture Manual Popup (shown once on first camera open) */}
+      {showGestureManual && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 backdrop-blur-md p-6"
+          onClick={handleDismissGestureManual}
+        >
+          <div
+            className="relative flex w-full max-w-md flex-col rounded-2xl border border-[#26262A] bg-[#161618] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={handleDismissGestureManual}
+              className="absolute right-4 top-4 rounded-lg p-1.5 text-[#8E8E93] hover:bg-[#26262A] hover:text-[#F5F5F7] transition-colors cursor-pointer"
+              aria-label="Close gesture guide"
+            >
+              <X className="h-5 w-5" />
+            </button>
+
+            <div className="mb-5 flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#CCFF00]/15 border border-[#CCFF00]/40 text-[#CCFF00]">
+                <Hand className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="font-mono-hud text-[10px] uppercase tracking-[0.16em] text-[#CCFF00]">
+                  HANDS-FREE CONTROLS
+                </p>
+                <h2 className="font-display text-lg font-bold text-[#F5F5F7]">
+                  Gesture Guide
+                </h2>
+              </div>
+            </div>
+
+            {/* 2x2 Big Visual Gesture Grid */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-[#26262A] bg-[#0B0B0C] px-3 py-5 text-center">
+                <span className="text-5xl leading-none mb-3 select-none">✋</span>
+                <p className="font-display text-sm font-bold text-[#F5F5F7]">Right Palm</p>
+                <p className="mt-0.5 font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]">
+                  Next Shirt
+                </p>
+              </div>
+
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-[#26262A] bg-[#0B0B0C] px-3 py-5 text-center">
+                <span className="text-5xl leading-none mb-3 select-none">🤚</span>
+                <p className="font-display text-sm font-bold text-[#F5F5F7]">Left Palm</p>
+                <p className="mt-0.5 font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]">
+                  Previous Shirt
+                </p>
+              </div>
+
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-[#26262A] bg-[#0B0B0C] px-3 py-5 text-center">
+                <span className="text-5xl leading-none mb-3 select-none">👍</span>
+                <p className="font-display text-sm font-bold text-[#F5F5F7]">Thumbs Up</p>
+                <p className="mt-0.5 font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]">
+                  Change Color
+                </p>
+              </div>
+
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-[#26262A] bg-[#0B0B0C] px-3 py-5 text-center">
+                <span className="text-5xl leading-none mb-3 select-none">✌️</span>
+                <p className="font-display text-sm font-bold text-[#F5F5F7]">Peace Sign</p>
+                <p className="mt-0.5 font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]">
+                  3s Capture
+                </p>
+              </div>
+            </div>
+
+            <p className="mt-4 text-center font-mono-hud text-[10px] uppercase tracking-wider text-[#8E8E93]">
+              Hold each gesture ~1s • Toggle anytime in top bar
+            </p>
+
+            <button
+              type="button"
+              onClick={handleDismissGestureManual}
+              className="mt-4 w-full rounded-xl bg-[#CCFF00] py-2.5 font-display text-sm font-bold text-[#0B0B0C] shadow-[0_0_24px_rgba(204,255,0,0.22)] hover:bg-[#d8ff33] transition-colors cursor-pointer"
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

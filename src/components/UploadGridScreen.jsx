@@ -8,12 +8,17 @@ import {
   CheckCircle2,
   Upload,
   Layers,
+  ListPlus,
 } from 'lucide-react';
+import QueueBar from './QueueBar';
 
 export default function UploadGridScreen({
   photos = [], // Array of { id, url, angle, angleDeg, label, classifying }
   teeName,
   cutoutMode,
+  queueTees = [],
+  customQueuedCount = 0,
+  maxCustomQueue = 4,
   onChangeTeeName,
   onChangeCutoutMode,
   onAddFiles,
@@ -21,6 +26,10 @@ export default function UploadGridScreen({
   onClearAll,
   onBackHome,
   onCreateTryOn,
+  onAddToQueue,
+  onRemoveFromQueue,
+  onClearQueue,
+  onLaunchQueue,
 }) {
   const [isDragging, setIsDragging] = useState(false);
 
@@ -36,6 +45,7 @@ export default function UploadGridScreen({
   };
 
   const canLaunch = photos.length > 0;
+  const canAddCustomToQueue = canLaunch && customQueuedCount < maxCustomQueue;
 
   return (
     <div className="flex h-screen w-screen flex-col bg-[#0B0B0C] text-[#F5F5F7] overflow-hidden">
@@ -229,8 +239,23 @@ export default function UploadGridScreen({
           )}
         </div>
 
+        {/* Compact Queue Bar (when items are queued, lets user queue up to 4 custom tees & launch) */}
+        {queueTees.length > 0 && (
+          <div className="mt-4 shrink-0">
+            <QueueBar
+              compact
+              queueTees={queueTees}
+              customQueuedCount={customQueuedCount}
+              maxCustom={maxCustomQueue}
+              onRemoveFromQueue={onRemoveFromQueue}
+              onClearQueue={onClearQueue}
+              onLaunchQueue={onLaunchQueue}
+            />
+          </div>
+        )}
+
         {/* Bottom Primary CTA Bar */}
-        <footer className="mt-5 flex shrink-0 items-center justify-between border-t border-[#26262A] pt-4">
+        <footer className="mt-4 flex shrink-0 items-center justify-between border-t border-[#26262A] pt-4">
           <div className="flex items-center gap-3 text-xs text-[#8E8E93]">
             {canLaunch ? (
               <Layers className="h-4 w-4 text-[#CCFF00]" />
@@ -239,19 +264,39 @@ export default function UploadGridScreen({
             )}
             <span>
               {canLaunch
-                ? `${photos.length} photo${photos.length > 1 ? 's' : ''} ready — we will extract & reconstruct all angles for live 360° try-on.`
-                : 'Drop at least 1 photo (or a full store model gallery) to reconstruct your T-shirt.'}
+                ? `${photos.length} photo${photos.length > 1 ? 's' : ''} ready — try on immediately or queue up to ${maxCustomQueue} custom tees (${customQueuedCount}/${maxCustomQueue} queued).`
+                : `Drop at least 1 photo to reconstruct a T-shirt. You can queue up to ${maxCustomQueue} custom tees (${customQueuedCount}/${maxCustomQueue} queued).`}
             </span>
           </div>
 
-          <button
-            onClick={onCreateTryOn}
-            disabled={!canLaunch}
-            className="flex items-center gap-2.5 rounded-xl bg-[#CCFF00] px-7 py-3.5 font-display text-sm font-bold text-[#0B0B0C] shadow-[0_0_28px_rgba(204,255,0,0.25)] hover:bg-[#d8ff33] disabled:opacity-35 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
-          >
-            <Sparkles className="h-4 w-4" />
-            Reconstruct 360° &amp; Try On
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onAddToQueue}
+              disabled={!canAddCustomToQueue}
+              className="flex items-center gap-2 rounded-xl border border-[#26262A] bg-[#161618] px-5 py-3.5 font-display text-sm font-semibold text-[#F5F5F7] hover:border-[#CCFF00]/70 hover:text-[#CCFF00] disabled:opacity-35 disabled:hover:border-[#26262A] disabled:hover:text-[#F5F5F7] disabled:cursor-not-allowed transition-all cursor-pointer"
+              title={
+                customQueuedCount >= maxCustomQueue
+                  ? `Maximum ${maxCustomQueue} custom T-shirts in queue`
+                  : 'Reconstruct this tee and add it to your Try-On Queue'
+              }
+            >
+              <ListPlus className="h-4 w-4 text-[#CCFF00]" />
+              {customQueuedCount >= maxCustomQueue
+                ? `Queue Full (${maxCustomQueue}/${maxCustomQueue})`
+                : `+ Add to Queue (${customQueuedCount}/${maxCustomQueue})`}
+            </button>
+
+            <button
+              type="button"
+              onClick={onCreateTryOn}
+              disabled={!canLaunch}
+              className="flex items-center gap-2.5 rounded-xl bg-[#CCFF00] px-7 py-3.5 font-display text-sm font-bold text-[#0B0B0C] shadow-[0_0_28px_rgba(204,255,0,0.25)] hover:bg-[#d8ff33] disabled:opacity-35 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              <Sparkles className="h-4 w-4" />
+              Reconstruct 360° &amp; Try On
+            </button>
+          </div>
         </footer>
       </main>
     </div>

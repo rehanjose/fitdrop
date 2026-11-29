@@ -77,12 +77,43 @@ export default function SnapshotModal({ snapshot, onClose }) {
       const tagText = `FIT: ${snapshot.fitLabel} • ${snapshot.viewLabel}`;
       ctx.font = '700 14px "JetBrains Mono", monospace';
       const tagW = ctx.measureText(tagText).width + 32;
+      const tagX = cardW - pad - tagW;
       ctx.fillStyle = '#CCFF00';
       ctx.beginPath();
-      ctx.roundRect(cardW - pad - tagW, footY - 22, tagW, 38, 10);
+      ctx.roundRect(tagX, footY - 22, tagW, 38, 10);
       ctx.fill();
       ctx.fillStyle = '#0B0B0C';
-      ctx.fillText(tagText, cardW - pad - tagW + 16, footY + 2);
+      ctx.fillText(tagText, tagX + 16, footY + 2);
+
+      // Subtle Colorway Pill to the left of Fit Pill
+      if (snapshot.colorwayLabel) {
+        const cwText = `COLOR: ${snapshot.colorwayLabel}`;
+        ctx.font = '600 13px "JetBrains Mono", monospace';
+        const dotSpace = snapshot.colorwaySwatch ? 18 : 0;
+        const cwW = ctx.measureText(cwText).width + 28 + dotSpace;
+        const cwX = tagX - cwW - 12;
+
+        ctx.fillStyle = '#161618';
+        ctx.strokeStyle = '#26262A';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(cwX, footY - 22, cwW, 38, 10);
+        ctx.fill();
+        ctx.stroke();
+
+        if (snapshot.colorwaySwatch) {
+          ctx.fillStyle = snapshot.colorwaySwatch;
+          ctx.beginPath();
+          ctx.arc(cwX + 18, footY - 3, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = '#F5F5F7';
+        ctx.fillText(cwText, cwX + 14 + dotSpace, footY + 2);
+      }
     };
     img.src = snapshot.imageUrl;
   }, [snapshot]);
@@ -112,6 +143,17 @@ export default function SnapshotModal({ snapshot, onClose }) {
           <span className="rounded-md bg-[#CCFF00]/15 border border-[#CCFF00]/30 px-2.5 py-1 font-mono-hud text-[11px] uppercase tracking-widest text-[#CCFF00]">
             FIT: {snapshot.fitLabel}
           </span>
+          {snapshot.colorwayLabel && (
+            <span className="flex items-center gap-1.5 rounded-md bg-[#0B0B0C] border border-[#26262A] px-2.5 py-1 font-mono-hud text-[11px] uppercase tracking-widest text-[#F5F5F7]">
+              {snapshot.colorwaySwatch && (
+                <span
+                  className="h-2.5 w-2.5 rounded-full border border-white/30"
+                  style={{ backgroundColor: snapshot.colorwaySwatch }}
+                />
+              )}
+              {snapshot.colorwayLabel}
+            </span>
+          )}
           <h2 className="font-display text-xl font-bold text-[#F5F5F7]">
             Look Card Captured
           </h2>

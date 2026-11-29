@@ -24,6 +24,15 @@ export default function App() {
   const [wardrobe, setWardrobe] = useState(() => getDemoTees());
   const [activeTeeId, setActiveTeeId] = useState(() => getDemoTees()[0].id);
 
+  // Try-On Queue state (ordered list of tee IDs; up to 4 custom tees + any demo tees)
+  const MAX_CUSTOM_QUEUE = 4;
+  const [queueIds, setQueueIds] = useState([]);
+
+  const queueTees = queueIds
+    .map((id) => wardrobe.find((t) => t.id === id))
+    .filter(Boolean);
+  const customQueuedCount = queueTees.filter((t) => !t.isDemo).length;
+
   // Unified Multi-Photo Reconstruction Pool (1–8 photos of any angles -> reconstructed into 360° views)
   const [uploadedPhotos, setUploadedPhotos] = useState([]);
   const [teeName, setTeeName] = useState('');
@@ -219,9 +228,46 @@ export default function App() {
     ensureCameraAndNavigate('tryon');
   };
 
+  // Toggle any tee in/out of the Try-On Queue
+  const handleToggleQueueTee = useCallback(
+    (teeId) => {
+      setQueueIds((prev) => {
+        if (prev.includes(teeId)) {
+          return prev.filter((id) => id !== teeId);
+        }
+        const target = wardrobe.find((t) => t.id === teeId);
+        if (target && !target.isDemo) {
+          const currentCustom = prev.filter((id) => {
+            const item = wardrobe.find((w) => w.id === id);
+            return item && !item.isDemo;
+          }).length;
+          if (currentCustom >= MAX_CUSTOM_QUEUE) return prev;
+        }
+        return [...prev, teeId];
+      });
+    },
+    [wardrobe]
+  );
+
+  const handleRemoveFromQueue = useCallback((teeId) => {
+    setQueueIds((prev) => prev.filter((id) => id !== teeId));
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    setQueueIds([]);
+  }, []);
+
+  const handleLaunchQueue = useCallback(() => {
+    if (queueTees.length === 0) return;
+    setActiveTeeId(queueTees[0].id);
+    ensureCameraAndNavigate('tryon');
+  }, [queueTees, ensureCameraAndNavigate]);
+
   // Reconstruct ALL uploaded photos into a 360° Multi-Angle Virtual T-Shirt!
-  const handleCreateVirtualTryOn = async () => {
-    if (uploadedPhotos.length === 0) return;
+  // mode: 'tryon' (reconstruct & launch camera) | 'queue' (reconstruct & add to Try-On Queue)
+  const handleCreateVirtualTryOn = async (mode = 'tryon') => {
+    if (isProcessing || uploadedPhotos.length === 0) return;
+    if (mode === 'queue' && customQueuedCount >= MAX_CUSTOM_QUEUE) return;
 
     setIsProcessing(true);
     setProcessProgress(5);
@@ -324,12 +370,22 @@ export default function App() {
       };
 
       setWardrobe((prev) => [newTee, ...prev]);
-      setActiveTeeId(newTee.id);
       setProcessProgress(100);
-      setIsProcessing(false);
-      ensureCameraAndNavigate('tryon');
+
+      if (mode === 'queue') {
+        setQueueIds((prev) => (prev.includes(newTee.id) ? prev : [...prev, newTee.id]));
+        setUploadedPhotos([]);
+        setTeeName('');
+      } else {
+        setActiveTeeId(newTee.id);
+        if (queueIds.length > 0 && customQueuedCount < MAX_CUSTOM_QUEUE) {
+          setQueueIds((prev) => (prev.includes(newTee.id) ? prev : [newTee.id, ...prev]));
+        }
+        ensureCameraAndNavigate('tryon');
+      }
     } catch (err) {
       console.error('Garment reconstruction error:', err);
+    } finally {
       setIsProcessing(false);
     }
   };
@@ -340,9 +396,17 @@ export default function App() {
         <HomeScreen
           poseStatus={poseStatus}
           demoTees={wardrobe.filter((t) => t.isDemo)}
+          queueIds={queueIds}
+          queueTees={queueTees}
+          customQueuedCount={customQueuedCount}
+          maxCustomQueue={MAX_CUSTOM_QUEUE}
           onOpenUpload={() => setScreen('upload')}
           onDropFiles={handleSmartMultiFiles}
           onLaunchDemoTee={handleLaunchDemoTee}
+          onToggleQueueTee={handleToggleQueueTee}
+          onRemoveFromQueue={handleRemoveFromQueue}
+          onClearQueue={handleClearQueue}
+          onLaunchQueue={handleLaunchQueue}
         />
       )}
 
@@ -351,6 +415,9 @@ export default function App() {
           photos={uploadedPhotos}
           teeName={teeName}
           cutoutMode={cutoutMode}
+          queueTees={queueTees}
+          customQueuedCount={customQueuedCount}
+          maxCustomQueue={MAX_CUSTOM_QUEUE}
           onChangeTeeName={setTeeName}
           onChangeCutoutMode={setCutoutMode}
           onAddFiles={handleSmartMultiFiles}
@@ -359,7 +426,11 @@ export default function App() {
           }
           onClearAll={() => setUploadedPhotos([])}
           onBackHome={() => setScreen('home')}
-          onCreateTryOn={handleCreateVirtualTryOn}
+          onCreateTryOn={() => handleCreateVirtualTryOn('tryon')}
+          onAddToQueue={() => handleCreateVirtualTryOn('queue')}
+          onRemoveFromQueue={handleRemoveFromQueue}
+          onClearQueue={handleClearQueue}
+          onLaunchQueue={handleLaunchQueue}
         />
       )}
 
@@ -367,6 +438,7 @@ export default function App() {
         <TryOnStudioScreen
           stream={cameraStream}
           wardrobe={wardrobe}
+          queueTees={queueTees}
           activeTeeId={activeTeeId}
           onSelectTee={setActiveTeeId}
           onCaptureSnapshot={setSnapshot}

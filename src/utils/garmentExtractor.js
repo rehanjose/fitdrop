@@ -51,6 +51,16 @@ function getClothWorker() {
     workerInstance.onerror = (err) => {
       console.error('Cloth parser worker error:', err);
       notifyStatus('error');
+      for (const [, { reject }] of pendingRequests) {
+        reject(new Error(err?.message || 'Cloth parser worker crashed'));
+      }
+      pendingRequests.clear();
+      try {
+        workerInstance?.terminate();
+      } catch {
+        // ignore
+      }
+      workerInstance = null;
     };
   }
   return workerInstance;
@@ -425,11 +435,33 @@ export async function extractGarmentWithSegFormer(imageSrc, onProgress) {
 
   onProgress?.(35, 'Running SegFormer-B2 cloth parsing (Web Worker)...');
 
-  // 3. Dispatch to Web Worker (WebGPU -> WASM SIMD)
+  // 3. Dispatch to Web Worker (WebGPU -> WASM SIMD) with timeout so it can never hang
   const worker = getClothWorker();
   const id = ++reqCounter;
   const result = await new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (pendingRequests.has(id)) {
+        pendingRequests.delete(id);
+        try {
+          workerInstance?.terminate();
+        } catch {
+          // ignore
+        }
+        workerInstance = null;
+        reject(new Error('SegFormer-B2 worker timed out'));
+      }
+    }, 15000);
+
+    pendingRequests.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    });
     worker.postMessage(
       { type: 'segment', id, rgbaBuffer: transferBuf, size: INF_SIZE },
       [transferBuf]

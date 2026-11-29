@@ -30,6 +30,7 @@ const CLASS_DRESS = 7;
 let session = null;
 let sessionPromise = null;
 let activeProvider = 'wasm';
+let inferenceQueue = Promise.resolve();
 
 async function getSession() {
   if (session) return session;
@@ -102,96 +103,104 @@ self.onmessage = async (event) => {
   }
 
   if (type === 'segment') {
-    try {
-      const t0 = performance.now();
-      const s = await getSession();
-      const rgba = new Uint8ClampedArray(rgbaBuffer);
-      const inputTensor = preprocessRgbaToTensor(rgba, size || INPUT_SIZE);
-      const inputName = s.inputNames[0];
+    inferenceQueue = inferenceQueue
+      .then(async () => {
+        try {
+          const t0 = performance.now();
+          const s = await getSession();
+          const rgba = new Uint8ClampedArray(rgbaBuffer);
+          const inputTensor = preprocessRgbaToTensor(rgba, size || INPUT_SIZE);
+          const inputName = s.inputNames[0];
 
-      const outputs = await s.run({ [inputName]: inputTensor });
-      const logitsTensor = outputs[s.outputNames[0]];
-      // Expected shape: [1, 18, 128, 128]
-      const [, numClasses, maskH, maskW] = logitsTensor.dims;
-      const logits = new Float32Array(logitsTensor.data);
-      inputTensor.dispose?.();
-      logitsTensor.dispose?.();
-      const spatialSize = maskH * maskW;
+          const outputs = await s.run({ [inputName]: inputTensor });
+          const logitsTensor = outputs[s.outputNames[0]];
+          // Expected shape: [1, 18, 128, 128]
+          const [, numClasses, maskH, maskW] = logitsTensor.dims;
+          const rawLogits =
+            typeof logitsTensor.getData === 'function'
+              ? await logitsTensor.getData()
+              : logitsTensor.data;
+          const logits = new Float32Array(rawLogits);
+          inputTensor.dispose?.();
+          logitsTensor.dispose?.();
+          const spatialSize = maskH * maskW;
 
-      const alphaMask = new Uint8ClampedArray(spatialSize);
-      let upperCount = 0;
-      let dressCount = 0;
+          const alphaMask = new Uint8ClampedArray(spatialSize);
+          let upperCount = 0;
+          let dressCount = 0;
 
-      // Pass 1: Compute per-pixel argmax & soft probability for class 4 (upper-clothes)
-      const upperProbs = new Float32Array(spatialSize);
-      const dressProbs = new Float32Array(spatialSize);
+          // Pass 1: Compute per-pixel argmax & soft probability for class 4 (upper-clothes)
+          const upperProbs = new Float32Array(spatialSize);
+          const dressProbs = new Float32Array(spatialSize);
 
-      for (let i = 0; i < spatialSize; i++) {
-        let maxLogit = -Infinity;
-        let argmax = 0;
-        for (let c = 0; c < numClasses; c++) {
-          const val = logits[c * spatialSize + i];
-          if (val > maxLogit) {
-            maxLogit = val;
-            argmax = c;
+          for (let i = 0; i < spatialSize; i++) {
+            let maxLogit = -Infinity;
+            let argmax = 0;
+            for (let c = 0; c < numClasses; c++) {
+              const val = logits[c * spatialSize + i];
+              if (val > maxLogit) {
+                maxLogit = val;
+                argmax = c;
+              }
+            }
+
+            // Numerically stable softmax for target classes
+            let expSum = 0;
+            for (let c = 0; c < numClasses; c++) {
+              expSum += Math.exp(logits[c * spatialSize + i] - maxLogit);
+            }
+
+            const pUpper = Math.exp(logits[CLASS_UPPER_CLOTHES * spatialSize + i] - maxLogit) / expSum;
+            const pDress = Math.exp(logits[CLASS_DRESS * spatialSize + i] - maxLogit) / expSum;
+
+            upperProbs[i] = pUpper;
+            dressProbs[i] = pDress;
+
+            if (argmax === CLASS_UPPER_CLOTHES) upperCount++;
+            else if (argmax === CLASS_DRESS) dressCount++;
           }
+
+          // Strictly isolate `upper-clothes` (class 4). Only include `dress` (class 7) if an oversized/long
+          // flat-lay top was classified almost exclusively as dress (> 3x upper-clothes).
+          const useDressAssist = upperCount < spatialSize * 0.025 && dressCount > spatialSize * 0.04;
+          let foregroundPixels = 0;
+
+          for (let i = 0; i < spatialSize; i++) {
+            const p = useDressAssist ? Math.min(1, upperProbs[i] + dressProbs[i]) : upperProbs[i];
+            // Smooth S-curve ramp between 0.22 and 0.68 for crisp yet anti-aliased garment edges
+            let a = 0;
+            if (p >= 0.68) {
+              a = 255;
+            } else if (p > 0.22) {
+              const t = (p - 0.22) / 0.46;
+              a = Math.round(t * t * (3 - 2 * t) * 255);
+            }
+            alphaMask[i] = a;
+            if (a > 128) foregroundPixels++;
+          }
+
+          const elapsedMs = Math.round(performance.now() - t0);
+          self.postMessage(
+            {
+              type: 'result',
+              id,
+              maskBuffer: alphaMask.buffer,
+              maskW,
+              maskH,
+              coverage: foregroundPixels / spatialSize,
+              provider: activeProvider,
+              elapsedMs,
+            },
+            [alphaMask.buffer]
+          );
+        } catch (err) {
+          self.postMessage({
+            type: 'error',
+            id,
+            error: err?.message || String(err),
+          });
         }
-
-        // Numerically stable softmax for target classes
-        let expSum = 0;
-        for (let c = 0; c < numClasses; c++) {
-          expSum += Math.exp(logits[c * spatialSize + i] - maxLogit);
-        }
-
-        const pUpper = Math.exp(logits[CLASS_UPPER_CLOTHES * spatialSize + i] - maxLogit) / expSum;
-        const pDress = Math.exp(logits[CLASS_DRESS * spatialSize + i] - maxLogit) / expSum;
-
-        upperProbs[i] = pUpper;
-        dressProbs[i] = pDress;
-
-        if (argmax === CLASS_UPPER_CLOTHES) upperCount++;
-        else if (argmax === CLASS_DRESS) dressCount++;
-      }
-
-      // Strictly isolate `upper-clothes` (class 4). Only include `dress` (class 7) if an oversized/long
-      // flat-lay top was classified almost exclusively as dress (> 3x upper-clothes).
-      const useDressAssist = upperCount < spatialSize * 0.025 && dressCount > spatialSize * 0.04;
-      let foregroundPixels = 0;
-
-      for (let i = 0; i < spatialSize; i++) {
-        const p = useDressAssist ? Math.min(1, upperProbs[i] + dressProbs[i]) : upperProbs[i];
-        // Smooth S-curve ramp between 0.22 and 0.68 for crisp yet anti-aliased garment edges
-        let a = 0;
-        if (p >= 0.68) {
-          a = 255;
-        } else if (p > 0.22) {
-          const t = (p - 0.22) / 0.46;
-          a = Math.round(t * t * (3 - 2 * t) * 255);
-        }
-        alphaMask[i] = a;
-        if (a > 128) foregroundPixels++;
-      }
-
-      const elapsedMs = Math.round(performance.now() - t0);
-      self.postMessage(
-        {
-          type: 'result',
-          id,
-          maskBuffer: alphaMask.buffer,
-          maskW,
-          maskH,
-          coverage: foregroundPixels / spatialSize,
-          provider: activeProvider,
-          elapsedMs,
-        },
-        [alphaMask.buffer]
-      );
-    } catch (err) {
-      self.postMessage({
-        type: 'error',
-        id,
-        error: err?.message || String(err),
-      });
-    }
+      })
+      .catch(() => {});
   }
 };

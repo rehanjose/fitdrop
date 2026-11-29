@@ -1,12 +1,29 @@
 import React, { useState, useRef } from 'react';
-import { Upload, Sparkles, ArrowUpRight, Layers, CheckCircle2 } from 'lucide-react';
+import {
+  Upload,
+  Sparkles,
+  ArrowUpRight,
+  Layers,
+  CheckCircle2,
+  Plus,
+  Check,
+} from 'lucide-react';
+import QueueBar from './QueueBar';
 
 export default function HomeScreen({
   poseStatus,
   demoTees,
+  queueIds = [],
+  queueTees = [],
+  customQueuedCount = 0,
+  maxCustomQueue = 4,
   onOpenUpload,
   onDropFiles,
   onLaunchDemoTee,
+  onToggleQueueTee,
+  onRemoveFromQueue,
+  onClearQueue,
+  onLaunchQueue,
 }) {
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef(null);
@@ -39,6 +56,7 @@ export default function HomeScreen({
     if (files.length > 0) {
       onDropFiles(files);
     }
+    e.target.value = '';
   };
 
   return (
@@ -79,7 +97,11 @@ export default function HomeScreen({
       </header>
 
       {/* Main Widescreen Split Content */}
-      <main className="flex flex-1 flex-col justify-between px-8 py-6 min-h-0">
+      <main
+        className={`flex flex-1 flex-col justify-between px-8 pt-6 min-h-0 ${
+          queueTees.length > 0 ? 'pb-24' : 'pb-6'
+        }`}
+      >
         {/* Hero + Two Large Action Cards */}
         <div className="grid grid-cols-12 gap-6 items-center my-auto">
           {/* Left Hero Column */}
@@ -184,35 +206,87 @@ export default function HomeScreen({
           </div>
 
           <div className="grid grid-cols-5 gap-3.5">
-            {demoTees.map((tee) => (
-              <button
-                key={tee.id}
-                onClick={() => onLaunchDemoTee(tee)}
-                className="group flex items-center gap-3.5 rounded-2xl border border-[#26262A] bg-[#161618] p-2.5 text-left hover:border-[#CCFF00]/70 hover:bg-[#1C1C20] transition-all cursor-pointer"
-              >
-                <div className="flex h-16 w-14 shrink-0 items-center justify-center rounded-xl bg-[#0B0B0C] border border-[#26262A] p-1 overflow-hidden">
-                  <img
-                    src={tee.frontUrl}
-                    alt={tee.name}
-                    className="h-full w-full object-contain group-hover:scale-105 transition-transform"
-                  />
+            {demoTees.map((tee) => {
+              const isQueued = queueIds.includes(tee.id);
+              return (
+                <div
+                  key={tee.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onLaunchDemoTee(tee)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onLaunchDemoTee(tee);
+                    }
+                  }}
+                  className={`group flex flex-col justify-between gap-2 rounded-2xl border bg-[#161618] p-2.5 text-left transition-all cursor-pointer ${
+                    isQueued
+                      ? 'border-[#CCFF00]/70 bg-[#1A1B16]'
+                      : 'border-[#26262A] hover:border-[#CCFF00]/70 hover:bg-[#1C1C20]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-16 w-14 shrink-0 items-center justify-center rounded-xl bg-[#0B0B0C] border border-[#26262A] p-1 overflow-hidden">
+                      <img
+                        src={tee.frontUrl}
+                        alt={tee.name}
+                        className="h-full w-full object-contain group-hover:scale-105 transition-transform"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-display text-sm font-semibold text-[#F5F5F7] group-hover:text-[#CCFF00] transition-colors">
+                        {tee.name}
+                      </p>
+                      <p className="font-mono-hud text-[10px] uppercase tracking-wider text-[#8E8E93] mt-0.5">
+                        {tee.tag} • {tee.defaultFit}
+                      </p>
+                      <p className="font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]/80 mt-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        TRY ON LIVE →
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleQueueTee?.(tee.id);
+                    }}
+                    className={`flex w-full items-center justify-center gap-1.5 rounded-xl border py-1.5 font-mono-hud text-[10px] font-semibold uppercase tracking-wider transition-all cursor-pointer ${
+                      isQueued
+                        ? 'border-[#CCFF00] bg-[#CCFF00]/15 text-[#CCFF00] hover:bg-[#CCFF00]/25'
+                        : 'border-[#26262A] bg-[#0B0B0C] text-[#8E8E93] hover:border-[#CCFF00]/50 hover:text-[#F5F5F7]'
+                    }`}
+                  >
+                    {isQueued ? (
+                      <>
+                        <Check className="h-3 w-3" />
+                        In Queue
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="h-3 w-3" />
+                        Add to Queue
+                      </>
+                    )}
+                  </button>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-display text-sm font-semibold text-[#F5F5F7] group-hover:text-[#CCFF00] transition-colors">
-                    {tee.name}
-                  </p>
-                  <p className="font-mono-hud text-[10px] uppercase tracking-wider text-[#8E8E93] mt-0.5">
-                    {tee.tag} • {tee.defaultFit}
-                  </p>
-                  <p className="font-mono-hud text-[10px] uppercase tracking-wider text-[#CCFF00]/80 mt-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                    TRY ON LIVE →
-                  </p>
-                </div>
-              </button>
-            ))}
+              );
+            })}
           </div>
         </section>
       </main>
+
+      {/* Floating Try-On Queue Bar */}
+      <QueueBar
+        queueTees={queueTees}
+        customQueuedCount={customQueuedCount}
+        maxCustom={maxCustomQueue}
+        onRemoveFromQueue={onRemoveFromQueue}
+        onClearQueue={onClearQueue}
+        onLaunchQueue={onLaunchQueue}
+      />
     </div>
   );
 }

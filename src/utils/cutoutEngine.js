@@ -981,20 +981,25 @@ export async function processGarmentImage(imageSrc, mode = 'ai', onProgress) {
       onProgress?.(10, 'Initializing local AI cutout...');
       const { removeBackground } = await import('@imgly/background-removal');
 
-      const blob = await removeBackground(imageSrc, {
-        model: 'isnet_fp16',
-        progress: (key, current, total) => {
-          if (total > 0) {
-            const pct = Math.min(84, Math.round(15 + (current / total) * 68));
-            const label = key.includes('fetch')
-              ? 'Loading local AI model (first run only)...'
-              : modelLandmarks
-              ? 'Model shoot detected — isolating subject...'
-              : 'Removing background...';
-            onProgress?.(pct, label);
-          }
-        },
-      });
+      const blob = await Promise.race([
+        removeBackground(imageSrc, {
+          model: 'isnet_fp16',
+          progress: (key, current, total) => {
+            if (total > 0) {
+              const pct = Math.min(84, Math.round(15 + (current / total) * 68));
+              const label = key.includes('fetch')
+                ? 'Loading local AI model (first run only)...'
+                : modelLandmarks
+                ? 'Model shoot detected — isolating subject...'
+                : 'Removing background...';
+              onProgress?.(pct, label);
+            }
+          },
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Background removal timed out')), 20000)
+        ),
+      ]);
 
       rawCutout = await new Promise((resolve, reject) => {
         const reader = new FileReader();
