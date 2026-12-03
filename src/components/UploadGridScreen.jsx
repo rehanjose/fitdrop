@@ -23,6 +23,7 @@ export default function UploadGridScreen({
   onChangeCutoutMode,
   onAddFiles,
   onRemovePhoto,
+  onCyclePhotoAngle,
   onClearAll,
   onBackHome,
   onCreateTryOn,
@@ -97,8 +98,8 @@ export default function UploadGridScreen({
               Drop all angles of your T-shirt
             </h2>
             <p className="text-sm text-[#8E8E93] mt-0.5">
-              Upload 1–8 photos (flat-lay or online store model shoots). We extract the T-shirt from
-              every angle and reconstruct a seamless 360° try-on.
+              Upload 1–8 photos (flat-lay or store model shoots). For flat-lays, photo 1 = Front
+              &amp; photo 2 = Back — click any angle badge to switch.
             </p>
           </div>
 
@@ -187,17 +188,33 @@ export default function UploadGridScreen({
                     className="h-full w-full object-contain p-2"
                   />
 
-                  {/* Auto-detected Angle Badge */}
-                  <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded-full bg-black/80 backdrop-blur-md border border-[#26262A] px-2.5 py-1">
+                  {/* Clickable Angle Badge (click to toggle FRONT / BACK / LEFT / RIGHT) */}
+                  <button
+                    type="button"
+                    onClick={() => onCyclePhotoAngle?.(photo.id)}
+                    className={`absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded-full bg-black/85 backdrop-blur-md border px-2.5 py-1 transition-colors cursor-pointer ${
+                      photo.angle === 'back'
+                        ? 'border-[#CCFF00]/70 hover:border-[#CCFF00]'
+                        : 'border-[#26262A] hover:border-[#CCFF00]/70'
+                    }`}
+                    title="Click to switch angle (Front / Back / Left / Right)"
+                  >
                     <span
                       className={`h-1.5 w-1.5 rounded-full ${
-                        photo.classifying ? 'bg-amber-400 animate-pulse' : 'bg-[#CCFF00]'
+                        photo.classifying
+                          ? 'bg-amber-400 animate-pulse'
+                          : photo.angle === 'back'
+                          ? 'bg-sky-400'
+                          : 'bg-[#CCFF00]'
                       }`}
                     />
                     <span className="font-mono-hud text-[9px] font-semibold uppercase tracking-wider text-[#F5F5F7]">
                       {photo.classifying ? 'SCANNING...' : photo.label}
                     </span>
-                  </div>
+                    {!photo.classifying && (
+                      <span className="font-mono-hud text-[8px] text-[#8E8E93]">↻</span>
+                    )}
+                  </button>
 
                   {/* Remove Button */}
                   <button

@@ -820,6 +820,7 @@ export function drawForegroundBodyOcclusion(
     shoulderWidth,
     sideBlend = 0,
     backBlend = 0,
+    isCustomBack = false,
     skinTone = null,
   } = landmarksCanvas;
 
@@ -841,7 +842,7 @@ export function drawForegroundBodyOcclusion(
     const neckHalfW = baseHalfW * (1 - sideBlend) + sideHalfW * sideBlend;
 
     const frontScoopY = shMidY - shoulderWidth * 0.10;
-    const backScoopY = shMidY - shoulderWidth * 0.19;
+    const backScoopY = shMidY - shoulderWidth * (isCustomBack ? 0.24 : 0.19);
     const sideScoopY = shMidY - shoulderWidth * 0.20;
     const baseScoopY = frontScoopY * (1 - backBlend) + backScoopY * backBlend;
     const collarY = baseScoopY * (1 - sideBlend) + sideScoopY * sideBlend;
@@ -850,9 +851,11 @@ export function drawForegroundBodyOcclusion(
     oCtx.save();
     oCtx.filter = 'blur(1.6px)';
     oCtx.fillStyle = '#ffffff';
-    // Keep outer head canopy strictly ABOVE the shoulders (at jaw/chin level) so it NEVER
-    // exposes bare upper shoulders, while dipping ONLY down the center neck into the collar hole!
-    const jawY = Math.min(collarY - shoulderWidth * 0.14, nose.y + (shMidY - nose.y) * 0.44);
+    // Keep outer head canopy strictly ABOVE the shoulders (at jaw/chin/hairline level) so it NEVER
+    // exposes bare upper shoulders and NEVER lets the back collar overlap the head/ears!
+    const jawY = isCustomBack
+      ? Math.min(collarY - shoulderWidth * 0.05, nose.y + (shMidY - nose.y) * 0.42)
+      : Math.min(collarY - shoulderWidth * 0.14, nose.y + (shMidY - nose.y) * 0.44);
     oCtx.beginPath();
     oCtx.moveTo(0, 0);
     oCtx.lineTo(cw, 0);

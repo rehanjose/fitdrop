@@ -143,23 +143,39 @@ export async function instantLightBgCutout(imageSrc, onProgress, skipTrim = fals
   let head = 0;
   let tail = 0;
 
-  // Tight 16 tolerance for pure studio white (protects white/ecru tees!), 42 for real room walls
-  const colorTol = isPureStudioBg ? 16 : 42;
-  const isBgPixel = (idx) => {
+  // Tight 16 tolerance for pure studio white (protects white/ecru tees!), 52 for real room walls/tables
+  const colorTol = isPureStudioBg ? 16 : 52;
+
+  // Also sample local border colors along each edge so surfaces with lighting gradients (tables/walls)
+  // get cleanly removed from all 4 sides without leaving a bottom patch.
+  const isBgPixel = (idx, refR = bgR, refG = bgG, refB = bgB) => {
     const r = data[idx];
     const g = data[idx + 1];
     const b = data[idx + 2];
     const dist = Math.sqrt(
-      (r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB)
+      (r - refR) * (r - refR) + (g - refG) * (g - refG) + (b - refB) * (b - refB)
     );
     return dist <= colorTol;
   };
 
-  // Seed BFS from all 4 image borders
-  const enqueue = (x, y) => {
+  // Seed BFS from all 4 image borders (comparing against both global border & local edge pixel)
+  const enqueue = (x, y, parentIdx = -1) => {
     const pos = y * w + x;
     if (visited[pos]) return;
-    if (isBgPixel(pos * 4)) {
+    const idx = pos * 4;
+    const matchesGlobal = isBgPixel(idx);
+    let matchesLocal = false;
+    if (!matchesGlobal && !isPureStudioBg && parentIdx >= 0) {
+      // Allow gentle gradient step across wooden tables/walls while staying close to border hue
+      const stepDist = Math.hypot(
+        data[idx] - data[parentIdx],
+        data[idx + 1] - data[parentIdx + 1],
+        data[idx + 2] - data[parentIdx + 2]
+      );
+      const looseGlobal = Math.hypot(data[idx] - bgR, data[idx + 1] - bgG, data[idx + 2] - bgB);
+      matchesLocal = stepDist <= 14 && looseGlobal <= 82;
+    }
+    if (matchesGlobal || matchesLocal) {
       visited[pos] = 1;
       queue[tail++] = pos;
     }
@@ -177,15 +193,16 @@ export async function instantLightBgCutout(imageSrc, onProgress, skipTrim = fals
   // 4-neighbor BFS flood fill
   while (head < tail) {
     const pos = queue[head++];
-    data[pos * 4 + 3] = 0; // Make transparent
+    const pIdx = pos * 4;
+    data[pIdx + 3] = 0; // Make transparent
 
     const x = pos % w;
     const y = (pos - x) / w;
 
-    if (x > 0) enqueue(x - 1, y);
-    if (x < w - 1) enqueue(x + 1, y);
-    if (y > 0) enqueue(x, y - 1);
-    if (y < h - 1) enqueue(x, y + 1);
+    if (x > 0) enqueue(x - 1, y, pIdx);
+    if (x < w - 1) enqueue(x + 1, y, pIdx);
+    if (y > 0) enqueue(x, y - 1, pIdx);
+    if (y < h - 1) enqueue(x, y + 1, pIdx);
   }
 
   // De-fringe 1px white studio halo on silhouette edge so dark tees have razor-clean edges
@@ -444,7 +461,7 @@ async function cleanUploadedGarmentCutout(dataUrl) {
     let tail = 0;
 
     const inHoldingZone = (x, y) =>
-      y < h * 0.44 || x < w * 0.24 || x > w * 0.76;
+      y < h * 0.44 || y > h * 0.86 || x < w * 0.24 || x > w * 0.76;
 
     const tryEnqueue = (x, y) => {
       if (x < 0 || x >= w || y < 0 || y >= h) return;
@@ -493,7 +510,222 @@ async function cleanUploadedGarmentCutout(dataUrl) {
   }
 
   ctx.putImageData(imgData, 0, 0);
-  return trimTransparentBounds(canvas.toDataURL('image/png'));
+  const cleanedUrl = await trimTransparentBounds(canvas.toDataURL('image/png'));
+  return normalizeWideFlatLayGarment(cleanedUrl);
+}
+
+/**
+ * Normalizes flat-lay T-shirts photographed with horizontally outstretched sleeves
+ * (e.g. laid flat on a table/bed with w/h > 1.02 and sleeve span > 1.38x torso width)
+ * into a realistic ghost-mannequin silhouette matching the 5 demo tees:
+ * - Rotates ONLY the left & right sleeves downward around their true shoulder pivots
+ *   from flat-lay horizontal (~15°–25°) to natural worn drape (~58°).
+ * - Draws the full unrotated center torso (collar, prints & flared bottom hem) cleanly
+ *   on top so there are ZERO seams, ZERO dangling strips, and exact demo-tee proportions!
+ * - Never runs on the 5 demo tees or normal model-shoot cutouts.
+ */
+async function normalizeWideFlatLayGarment(dataUrl) {
+  try {
+    const img = await loadImage(dataUrl);
+    const w = img.width;
+    const h = img.height;
+    if (w < 60 || h < 60) return dataUrl;
+
+    // Only apply to wide flat-lay T-pose garments (demo tees have w/h ~ 0.80–0.98)
+    if (w / h <= 1.02) return dataUrl;
+
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = w;
+    srcCanvas.height = h;
+    const sCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    sCtx.drawImage(img, 0, 0);
+    const srcData = sCtx.getImageData(0, 0, w, h).data;
+
+    // 1. Scan per-row left/right opaque bounds across the whole garment
+    const rowL = new Int32Array(h).fill(-1);
+    const rowR = new Int32Array(h).fill(-1);
+    for (let y = 0; y < h; y++) {
+      let lx = -1;
+      let rx = -1;
+      for (let x = 0; x < w; x++) {
+        if (srcData[(y * w + x) * 4 + 3] > 60) {
+          lx = x;
+          break;
+        }
+      }
+      if (lx >= 0) {
+        for (let x = w - 1; x >= lx; x--) {
+          if (srcData[(y * w + x) * 4 + 3] > 60) {
+            rx = x;
+            break;
+          }
+        }
+      }
+      rowL[y] = lx;
+      rowR[y] = rx;
+    }
+
+    // 2. Measure median torso width across the lower half (y in 55%..90%)
+    const lowerWidths = [];
+    for (let y = Math.floor(h * 0.55); y < Math.floor(h * 0.9); y++) {
+      if (rowL[y] >= 0) lowerWidths.push(rowR[y] - rowL[y]);
+    }
+    if (lowerWidths.length < 10) return dataUrl;
+    lowerWidths.sort((a, b) => a - b);
+    const medTorsoW = lowerWidths[Math.floor(lowerWidths.length * 0.5)];
+    if (medTorsoW < w * 0.3 || w / medTorsoW <= 1.38) return dataUrl;
+
+    // 3. Find the exact armpit Y where garment width narrows down to torso width
+    let armpitY = Math.floor(h * 0.44);
+    for (let y = Math.floor(h * 0.22); y < Math.floor(h * 0.62); y++) {
+      if (rowL[y] >= 0 && rowR[y] - rowL[y] <= medTorsoW * 1.12) {
+        armpitY = y;
+        break;
+      }
+    }
+
+    // 4. Measure torso left/right at the armpit & across the entire lower body (including flared hem)
+    let torsoL = w;
+    let torsoR = 0;
+    for (let y = armpitY; y < h; y++) {
+      if (rowL[y] >= 0) {
+        if (rowL[y] < torsoL) torsoL = rowL[y];
+        if (rowR[y] > torsoR) torsoR = rowR[y];
+      }
+    }
+    // Use waist/armpit x for the armhole seam pivot, and full [torsoL, torsoR] for the torso mask
+    const armpitL = rowL[armpitY] >= 0 ? rowL[armpitY] : torsoL;
+    const armpitR = rowR[armpitY] >= 0 ? rowR[armpitY] : torsoR;
+    const torsoW = torsoR - torsoL;
+    if (torsoW <= 0 || w / torsoW <= 1.34) return dataUrl;
+
+    // Find top shoulder Y right above each armpit
+    const findTopAtX = (px) => {
+      const cx = Math.max(0, Math.min(w - 1, Math.round(px)));
+      for (let y = 0; y < armpitY; y++) {
+        if (srcData[(y * w + cx) * 4 + 3] > 60) return y;
+      }
+      return Math.round(h * 0.04);
+    };
+    const shTopL = findTopAtX(armpitL + torsoW * 0.06);
+    const shTopR = findTopAtX(armpitR - torsoW * 0.06);
+
+    // Shoulder pivot points (slightly inside the armhole seam so rotated sleeves overlap smoothly!)
+    const pivLX = armpitL + torsoW * 0.05;
+    const pivLY = shTopL + (armpitY - shTopL) * 0.36;
+    const pivRX = armpitR - torsoW * 0.05;
+    const pivRY = shTopR + (armpitY - shTopR) * 0.36;
+
+    // 5. Measure actual current flat-lay sleeve angle (from shoulder pivot to outer sleeve centroid)
+    const measureSleeveAngle = (isLeft) => {
+      let sumX = 0;
+      let sumY = 0;
+      let cnt = 0;
+      const xStart = isLeft ? 0 : Math.min(w - 1, Math.round(armpitR + torsoW * 0.12));
+      const xEnd = isLeft ? Math.max(0, Math.round(armpitL - torsoW * 0.12)) : w - 1;
+      for (let y = 0; y < Math.min(h, armpitY + 12); y += 2) {
+        for (let x = xStart; x <= xEnd; x += 2) {
+          if (srcData[(y * w + x) * 4 + 3] > 60) {
+            sumX += x;
+            sumY += y;
+            cnt++;
+          }
+        }
+      }
+      if (cnt < 20) return 0.35; // ~20 deg default
+      const cx = sumX / cnt;
+      const cy = sumY / cnt;
+      const dx = isLeft ? pivLX - cx : cx - pivRX;
+      const dy = cy - (isLeft ? pivLY : pivRY);
+      return Math.atan2(Math.max(0, dy), Math.max(10, dx));
+    };
+
+    // Target natural ghost-mannequin sleeve angle (~58 deg = 1.01 rad, matching the 5 demo tees!)
+    const targetAngleRad = 1.02;
+    const leftCurrAngle = measureSleeveAngle(true);
+    const rightCurrAngle = measureSleeveAngle(false);
+    const leftRot = Math.max(0.32, Math.min(0.82, targetAngleRad - leftCurrAngle));
+    const rightRot = Math.max(0.32, Math.min(0.82, targetAngleRad - rightCurrAngle));
+
+    // 6. Render onto padded output canvas in 3 clean layers: Left Sleeve, Right Sleeve, Center Torso
+    const padX = Math.round(w * 0.18);
+    const padTop = Math.round(h * 0.08);
+    const padBot = Math.round(h * 0.18);
+    const outW = w + padX * 2;
+    const outH = h + padTop + padBot;
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    const oCtx = outCanvas.getContext('2d');
+    oCtx.imageSmoothingEnabled = true;
+    oCtx.imageSmoothingQuality = 'high';
+
+    const overlap = Math.max(14, Math.round(torsoW * 0.09));
+    const sleeveCutY = Math.min(h, armpitY + 6);
+
+    // Helper: draw one rotated sleeve (strictly clipped so nothing can ever poke above collar top)
+    const drawRotatedSleeve = (isLeft, pivX, pivY, angleRad) => {
+      oCtx.save();
+      // Hard ceiling at padTop (collar top) so rotated sleeve root can NEVER raise bounding box top
+      oCtx.beginPath();
+      oCtx.rect(0, padTop, outW, outH - padTop);
+      oCtx.clip();
+
+      oCtx.translate(padX + pivX, padTop + pivY);
+      // Counter-clockwise (-angle) droops LEFT sleeve down; clockwise (+angle) droops RIGHT sleeve down
+      oCtx.rotate(isLeft ? -angleRad : angleRad);
+      oCtx.translate(-pivX, -pivY);
+
+      // Clip cleanly to the sleeve + a small inner root tucked behind the torso armhole seam
+      const innerCutL = Math.min(w, pivX + 6);
+      const innerCutR = Math.max(0, pivX - 6);
+      oCtx.beginPath();
+      if (isLeft) {
+        oCtx.moveTo(0, 0);
+        oCtx.lineTo(innerCutL, 0);
+        oCtx.lineTo(Math.min(w, armpitL + overlap * 0.45), sleeveCutY);
+        oCtx.lineTo(0, sleeveCutY);
+      } else {
+        oCtx.moveTo(innerCutR, 0);
+        oCtx.lineTo(w, 0);
+        oCtx.lineTo(w, sleeveCutY);
+        oCtx.lineTo(Math.max(0, armpitR - overlap * 0.45), sleeveCutY);
+      }
+      oCtx.closePath();
+      oCtx.clip();
+
+      oCtx.drawImage(srcCanvas, 0, 0);
+      oCtx.restore();
+    };
+
+    // Layer 1 & 2: Rotated Left & Right Sleeves hanging naturally at ~58°
+    drawRotatedSleeve(true, pivLX, pivLY, leftRot);
+    drawRotatedSleeve(false, pivRX, pivRY, rightRot);
+
+    // Layer 3: Full Center Torso + Flared Hem drawn ON TOP (100% unrotated & razor-sharp!)
+    // Curved shoulder-to-armpit clip path blends the upper shoulder seam seamlessly over rotated sleeves
+    oCtx.save();
+    oCtx.translate(padX, padTop);
+    oCtx.beginPath();
+    oCtx.moveTo(armpitL + torsoW * 0.04, 0);
+    oCtx.lineTo(armpitR - torsoW * 0.04, 0);
+    oCtx.quadraticCurveTo(armpitR + 4, armpitY * 0.55, armpitR + 2, armpitY);
+    oCtx.lineTo(Math.min(w, torsoR + 6), armpitY);
+    oCtx.lineTo(Math.min(w, torsoR + 6), h);
+    oCtx.lineTo(Math.max(0, torsoL - 6), h);
+    oCtx.lineTo(Math.max(0, torsoL - 6), armpitY);
+    oCtx.lineTo(armpitL - 2, armpitY);
+    oCtx.quadraticCurveTo(armpitL - 4, armpitY * 0.55, armpitL + torsoW * 0.04, 0);
+    oCtx.closePath();
+    oCtx.clip();
+    oCtx.drawImage(srcCanvas, 0, 0);
+    oCtx.restore();
+
+    return trimTransparentBounds(outCanvas.toDataURL('image/png'));
+  } catch {
+    return dataUrl;
+  }
 }
 
 /**
@@ -880,8 +1112,10 @@ async function autoLevelCutoutWithPose(textureUrl, landmarks) {
 }
 
 /**
- * Checks if an uploaded flat-lay photo has a clean uniform/studio background around its border
- * (e.g. e-commerce product photo or screenshot on white/light-grey background).
+ * Checks if an uploaded flat-lay photo has a clean NEUTRAL studio background around its border
+ * (e.g. e-commerce product photo on pure white / light grey / studio neutral backdrop).
+ * Intentionally rejects warm/colored real-world surfaces (wooden tables, beds, room walls)
+ * so they always go through the full AI background-removal engine!
  */
 async function hasCleanUniformBackground(imageSrc) {
   try {
@@ -893,7 +1127,7 @@ async function hasCleanUniformBackground(imageSrc) {
     ctx.drawImage(img, 0, 0, 96, 96);
     const d = ctx.getImageData(0, 0, 96, 96).data;
 
-    // Sample right, top, and bottom borders (skipping left edge in case of e-commerce thumbnail strip!)
+    // Sample all 4 borders (skipping far-left thumbnail margin for store screenshots)
     const samples = [];
     for (let x = 16; x < 92; x += 4) {
       for (const y of [2, 93]) {
@@ -906,12 +1140,18 @@ async function hasCleanUniformBackground(imageSrc) {
       samples.push([d[idx], d[idx + 1], d[idx + 2]]);
     }
     const mean = [0, 1, 2].map((k) => samples.reduce((s, p) => s + p[k], 0) / samples.length);
+
+    // Reject colored/warm surfaces like wooden tables, floors, beds, or painted walls
+    const chroma = Math.max(mean[0], mean[1], mean[2]) - Math.min(mean[0], mean[1], mean[2]);
+    if (chroma > 20) return false;
+
+    // Must be a bright/neutral studio backdrop (very tight pixel uniformity)
     let closeCount = 0;
     for (const p of samples) {
       const dist = Math.hypot(p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]);
-      if (dist < 28) closeCount++;
+      if (dist < 16) closeCount++;
     }
-    return closeCount / samples.length > 0.82;
+    return closeCount / samples.length > 0.9;
   } catch {
     return false;
   }

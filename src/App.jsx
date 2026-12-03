@@ -186,12 +186,38 @@ export default function App() {
     if (imgFiles.length === 0) return;
 
     const dataUrls = await Promise.all(imgFiles.slice(0, 8).map(normalizeFileToDataUrl));
-    const validUrls = dataUrls.filter(Boolean);
-    if (validUrls.length === 0) return;
+    const validEntries = [];
+    for (let i = 0; i < Math.min(imgFiles.length, 8); i++) {
+      if (dataUrls[i]) {
+        validEntries.push({
+          url: dataUrls[i],
+          fileName: imgFiles[i].name || '',
+        });
+      }
+    }
+    if (validEntries.length === 0) return;
 
-    const newItems = validUrls.map((url, idx) => ({
+    const getFilenameAngleHint = (name) => {
+      const lower = (name || '').toLowerCase();
+      if (/\b(back|rear|reverse)\b|_back|-back/.test(lower)) {
+        return { angle: 'back', angleDeg: 180, label: 'BACK', score: 0.9 };
+      }
+      if (/\b(front)\b|_front|-front/.test(lower)) {
+        return { angle: 'front', angleDeg: 0, label: 'FRONT', score: 0.9 };
+      }
+      if (/\b(left)\b|_left|-left/.test(lower)) {
+        return { angle: 'left-side', angleDeg: -90, label: 'LEFT ANGLE', score: 0.85 };
+      }
+      if (/\b(right)\b|_right|-right/.test(lower)) {
+        return { angle: 'right-side', angleDeg: 90, label: 'RIGHT ANGLE', score: 0.85 };
+      }
+      return null;
+    };
+
+    const newItems = validEntries.map((entry, idx) => ({
       id: `photo-${Date.now()}-${idx}`,
-      url,
+      url: entry.url,
+      fileName: entry.fileName,
       angle: 'front',
       angleDeg: 0,
       label: 'SCANNING...',
@@ -202,24 +228,87 @@ export default function App() {
     setScreen('upload');
     setUploadedPhotos((prev) => [...prev, ...newItems].slice(0, 8));
 
-    // Classify sequentially (MediaPipe WASM detect() is single-threaded)
+    // Classify sequentially (MediaPipe WASM detect() is single-threaded).
+    // For flat-lay photos (no human model detected), automatically assign 1st -> FRONT, 2nd -> BACK!
     for (const item of newItems) {
-      const res = await classifyGarmentPhotoAngle(item.url);
-      setUploadedPhotos((prev) =>
-        prev.map((p) =>
+      const fileHint = getFilenameAngleHint(item.fileName);
+      const res = fileHint || (await classifyGarmentPhotoAngle(item.url));
+      const isFlatLay = !fileHint && (res.label === 'FLAT-LAY' || res.label === 'PRODUCT SHOT');
+
+      setUploadedPhotos((prev) => {
+        // Count already-assigned angles among OTHER photos in the pool
+        const otherPhotos = prev.filter((p) => p.id !== item.id && !p.classifying);
+        const hasFront = otherPhotos.some((p) => p.angle === 'front');
+        const hasBack = otherPhotos.some((p) => p.angle === 'back');
+        const hasLeft = otherPhotos.some((p) => p.angle === 'left-side');
+        const hasRight = otherPhotos.some((p) => p.angle === 'right-side');
+
+        let finalAngle = res.angle;
+        let finalAngleDeg = res.angleDeg;
+        let finalLabel = res.label;
+
+        if (isFlatLay) {
+          if (!hasFront) {
+            finalAngle = 'front';
+            finalAngleDeg = 0;
+            finalLabel = 'FRONT';
+          } else if (!hasBack) {
+            finalAngle = 'back';
+            finalAngleDeg = 180;
+            finalLabel = 'BACK';
+          } else if (!hasLeft) {
+            finalAngle = 'left-side';
+            finalAngleDeg = -90;
+            finalLabel = 'LEFT ANGLE';
+          } else if (!hasRight) {
+            finalAngle = 'right-side';
+            finalAngleDeg = 90;
+            finalLabel = 'RIGHT ANGLE';
+          } else {
+            finalAngle = 'front';
+            finalAngleDeg = 0;
+            finalLabel = 'FRONT';
+          }
+        }
+
+        return prev.map((p) =>
           p.id === item.id
             ? {
                 ...p,
-                angle: res.angle,
-                angleDeg: res.angleDeg,
-                label: res.label,
+                angle: finalAngle,
+                angleDeg: finalAngleDeg,
+                label: finalLabel,
                 score: res.score,
                 classifying: false,
               }
             : p
-        )
-      );
+        );
+      });
     }
+  }, []);
+
+  // Allow user to click any photo's angle badge to toggle FRONT -> BACK -> LEFT -> RIGHT
+  const handleCyclePhotoAngle = useCallback((photoId) => {
+    const order = [
+      { angle: 'front', angleDeg: 0, label: 'FRONT' },
+      { angle: 'back', angleDeg: 180, label: 'BACK' },
+      { angle: 'left-side', angleDeg: -90, label: 'LEFT ANGLE' },
+      { angle: 'right-side', angleDeg: 90, label: 'RIGHT ANGLE' },
+    ];
+    setUploadedPhotos((prev) =>
+      prev.map((p) => {
+        if (p.id !== photoId) return p;
+        const currIdx = order.findIndex((o) => o.angle === p.angle);
+        const next = order[(currIdx + 1) % order.length];
+        return {
+          ...p,
+          angle: next.angle,
+          angleDeg: next.angleDeg,
+          label: next.label,
+          classifying: false,
+        };
+      })
+    );
   }, []);
 
   // Launch 1-click demo tee straight into Try-On Studio
@@ -292,9 +381,20 @@ export default function App() {
           .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))[0] || null;
 
       const bestFront = pickBest('front') || readyPhotos[0];
-      const bestBack = pickBest('back');
+      let bestBack = pickBest('back');
       const bestLeft = pickBest('left-side');
       const bestRight = pickBest('right-side');
+
+      // Safety net for flat-lay uploads: if the user uploaded 2+ photos and none got tagged 'back',
+      // use the next uploaded photo (not bestFront) as the Back view instead of discarding it!
+      if (!bestBack && readyPhotos.length >= 2) {
+        const unused = readyPhotos.find(
+          (p) => p.id !== bestFront?.id && p.id !== bestLeft?.id && p.id !== bestRight?.id
+        );
+        if (unused) {
+          bestBack = unused;
+        }
+      }
 
       const toProcess = [
         { role: 'front', photo: bestFront },
@@ -424,6 +524,7 @@ export default function App() {
           onRemovePhoto={(id) =>
             setUploadedPhotos((prev) => prev.filter((p) => p.id !== id))
           }
+          onCyclePhotoAngle={handleCyclePhotoAngle}
           onClearAll={() => setUploadedPhotos([])}
           onBackHome={() => setScreen('home')}
           onCreateTryOn={() => handleCreateVirtualTryOn('tryon')}

@@ -53,6 +53,10 @@ export default function TryOnStudioScreen({
   const canvasRef = useRef(null);
 
   const activeTee = wardrobe.find((t) => t.id === activeTeeId) || wardrobe[0];
+  const activeTeeIsDemoRef = useRef(Boolean(activeTee?.isDemo));
+  useEffect(() => {
+    activeTeeIsDemoRef.current = Boolean(activeTee?.isDemo);
+  }, [activeTee]);
   const isCustomQueue = queueTees.length > 0;
   const stripTees = isCustomQueue ? queueTees : wardrobe;
   const activeStripIndex = stripTees.findIndex((t) => t.id === activeTee?.id);
@@ -848,7 +852,13 @@ export default function TryOnStudioScreen({
           // Smooth continuous 3D Front -> Side -> Back blend targets (ZERO sudden pop when turning!)
           const isFacingBack = shoulderDeltaRawX > 0.015 || (noseBehindHead && shoulderDeltaRawX > -0.02);
           const targetBackBlend = isFacingBack ? 1 : 0;
-          const targetSideBlend = Math.max(0, Math.min(1, (0.82 - cosTurn) / 0.42));
+          // Suppress side-profile blend once facing clearly back so back sleeves aren't cropped
+          // and side-arm occlusion never punches a white hole into the back of the T-shirt!
+          const backBroadFactor = isFacingBack
+            ? Math.max(0, Math.min(1, (shoulderDeltaRawX - 0.015) / 0.045))
+            : 0;
+          const targetSideBlend =
+            Math.max(0, Math.min(1, (0.76 - cosTurn) / 0.38)) * (1 - backBroadFactor);
           // Front graphic smoothly fades out between cosTurn 0.80 (~37°) and 0.45 (~63°)
           const targetFrontAlpha = isFacingBack
             ? 0
@@ -860,19 +870,36 @@ export default function TryOnStudioScreen({
 
           // Collar positioning: sit flush over the full trapezius/shoulders (zero bare shoulder strips!)
           // while staying cleanly at the base of the neck (never climbing up to the jaw/beard!)
-          const noseToShoulderY = shoulderMidY - pNose.y;
+          const earsVisBack =
+            pLEar && pREar && (lmLEar?.visibility ?? 0) > 0.25 && (lmREar?.visibility ?? 0) > 0.25;
+          const headRefY =
+            smooth.backBlend > 0.35 && earsVisBack
+              ? Math.min(pNose.y, (pLEar.y + pREar.y) * 0.5)
+              : pNose.y;
+          const noseToShoulderY = shoulderMidY - headRefY;
           const isOversizedFit = fitPreset.id === 'oversized';
+          const isCustomUploadedTee = !activeTeeIsDemoRef.current;
           const turnRaiseBlend = Math.max(smooth.backBlend, smooth.sideBlend);
           const frontCollarRaise = isOversizedFit ? -0.215 : -0.205;
-          const collarRaise = lerp(frontCollarRaise, -0.25, turnRaiseBlend);
-          const maxUpMult = lerp(isOversizedFit ? 0.60 : 0.58, 0.72, turnRaiseBlend);
+          // Uploaded custom back photos: balanced midpoint lift so collar sits cleanly at the base of the neck
+          // (never dropping below shoulders and never climbing up onto the back of the head!)
+          const targetBackRaise = isCustomUploadedTee ? -0.30 : -0.25;
+          const backCollarRaise = lerp(-0.25, targetBackRaise, smooth.backBlend);
+          const collarRaise = lerp(frontCollarRaise, backCollarRaise, turnRaiseBlend);
+          const targetBackMaxUp = isCustomUploadedTee ? 0.68 : 0.72;
+          const maxUpMult = lerp(
+            isOversizedFit ? 0.60 : 0.58,
+            lerp(0.72, targetBackMaxUp, smooth.backBlend),
+            turnRaiseBlend
+          );
           const maxUpwardCollar =
             noseToShoulderY > 15
               ? -noseToShoulderY * maxUpMult
-              : -torsoHeight * lerp(0.22, 0.27, turnRaiseBlend);
+              : -torsoHeight * lerp(0.22, lerp(0.27, isCustomUploadedTee ? 0.31 : 0.27, smooth.backBlend), turnRaiseBlend);
           const rawTopShift = torsoHeight * (collarRaise + cOff);
           const topShift = Math.max(maxUpwardCollar, rawTopShift);
-          const botShift = torsoHeight * (1.28 * fitPreset.h * lS - 0.14 + cOff);
+          const customBackBotLift = isCustomUploadedTee ? -0.03 * smooth.backBlend : 0;
+          const botShift = torsoHeight * (1.28 * fitPreset.h * lS - 0.14 + cOff + customBackBotLift);
 
           // Compute live arm lift using BOTH elbow & wrist so raising hands ALWAYS lifts sleeves & hem
           // (works even when sitting close to the laptop with elbows near the bottom edge!)
@@ -959,7 +986,7 @@ export default function TryOnStudioScreen({
             pt.y >= torsoTopY &&
             pt.y <= torsoBotY;
 
-          const isSideProfile = smooth.sideBlend > 0.35;
+          const isSideProfile = smooth.sideBlend > 0.35 && smooth.backBlend < 0.45;
           const leftIsNearSide = (lmLS.z ?? 0) < (lmRS.z ?? 0);
 
           const buildForegroundArm = (
@@ -967,6 +994,8 @@ export default function TryOnStudioScreen({
             lmSh, lmEl, lmWr, lmPk, lmIx, lmTh,
             pSh, pEl, pWr, pPk, pIx, pTh
           ) => {
+            // In Back View, never paint foreground arms over the back of the T-shirt!
+            if (smooth.backBlend > 0.45) return { inFront: false };
             const wristVis = lmWr?.visibility ?? 0;
             const elbowVis = lmEl?.visibility ?? 0;
             const indexVis = lmIx?.visibility ?? 0;
@@ -1058,6 +1087,7 @@ export default function TryOnStudioScreen({
             shoulderWidth: estFullShoulderW,
             sideBlend: smooth.sideBlend,
             backBlend: smooth.backBlend,
+            isCustomBack: isCustomUploadedTee && smooth.backBlend > 0.35,
             skinTone,
           };
 
