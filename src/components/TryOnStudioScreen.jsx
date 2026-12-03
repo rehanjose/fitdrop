@@ -88,20 +88,12 @@ export default function TryOnStudioScreen({
   const [gesturesEnabled, setGesturesEnabled] = useState(true);
   const [gestureHud, setGestureHud] = useState(null); // { type, label, progress } | null
   const [captureCountdown, setCaptureCountdown] = useState(null); // 3 | 2 | 1 | null
-  const [showGestureManual, setShowGestureManual] = useState(() => {
-    try {
-      return localStorage.getItem('fitdrop_gesture_manual_v2') !== '1';
-    } catch {
-      return true;
-    }
-  });
+  // Show the 2x2 Gesture Guide popup whenever a live try-on session starts
+  const [showGestureManual, setShowGestureManual] = useState(true);
+  const showGestureManualRef = useRef(true);
   const handleDismissGestureManual = useCallback(() => {
     setShowGestureManual(false);
-    try {
-      localStorage.setItem('fitdrop_gesture_manual_v2', '1');
-    } catch {
-      // ignore storage restrictions
-    }
+    showGestureManualRef.current = false;
   }, []);
   const captureCountdownRef = useRef(null);
   const countdownTimerRef = useRef(null);
@@ -251,6 +243,7 @@ export default function TryOnStudioScreen({
     let latestHandResult = null;
     let gestureHoldType = null;
     let gestureHoldStart = 0;
+    let gestureMissSince = 0;
     let gestureCooldownUntil = 0;
     let lastGestureUiPush = 0;
     let gestureUiActive = false;
@@ -378,10 +371,15 @@ export default function TryOnStudioScreen({
           console.warn('Pose frame warning:', detectErr);
         }
 
-        // 2b. Throttled Hands-Free Gesture Detection (every 3rd frame so live try-on stays lag-free)
-        if (controlsRef.current.gesturesEnabled && captureCountdownRef.current === null) {
+        // 2b. Throttled Hands-Free Gesture Detection (every 2nd frame normally, 3rd in low-power mode)
+        if (
+          controlsRef.current.gesturesEnabled &&
+          captureCountdownRef.current === null &&
+          !showGestureManualRef.current
+        ) {
           gestureFrameCounter++;
-          if (handLandmarker && gestureFrameCounter % 3 === 0) {
+          const handStride = lowPowerMode ? 3 : 2;
+          if (handLandmarker && gestureFrameCounter % handStride === 0) {
             try {
               const handTs = Math.max(nowMs, lastHandTimestampMs + 1);
               lastHandTimestampMs = handTs;
@@ -392,8 +390,13 @@ export default function TryOnStudioScreen({
           }
 
           if (nowMs >= gestureCooldownUntil) {
-            const detectedGesture = classifyStudioGesture(latestHandResult, poseLandmarks);
+            const detectedGesture = classifyStudioGesture(
+              latestHandResult,
+              poseLandmarks,
+              videoAspect
+            );
             if (detectedGesture) {
+              gestureMissSince = 0;
               if (gestureHoldType !== detectedGesture.type) {
                 gestureHoldType = detectedGesture.type;
                 gestureHoldStart = nowMs;
@@ -405,6 +408,7 @@ export default function TryOnStudioScreen({
                 gestureCooldownUntil = nowMs + 1500; // 1.5s cooldown
                 gestureHoldType = null;
                 gestureHoldStart = 0;
+                gestureMissSince = 0;
                 if (gestureUiActive) {
                   gestureUiActive = false;
                   setGestureHud(null);
@@ -418,7 +422,7 @@ export default function TryOnStudioScreen({
                 } else if (detectedGesture.type === 'peace') {
                   gestureActionsRef.current.startCountdown();
                 }
-              } else if (nowMs - lastGestureUiPush >= 45) {
+              } else if (nowMs - lastGestureUiPush >= 40) {
                 lastGestureUiPush = nowMs;
                 gestureUiActive = true;
                 setGestureHud({
@@ -427,22 +431,33 @@ export default function TryOnStudioScreen({
                   progress,
                 });
               }
-            } else {
-              gestureHoldType = null;
-              gestureHoldStart = 0;
-              if (gestureUiActive) {
-                gestureUiActive = false;
-                setGestureHud(null);
+            } else if (gestureHoldType) {
+              // 320ms flicker grace window so a single dropped hand frame doesn't reset hold progress!
+              if (!gestureMissSince) {
+                gestureMissSince = nowMs;
+              } else if (nowMs - gestureMissSince > 320) {
+                gestureHoldType = null;
+                gestureHoldStart = 0;
+                gestureMissSince = 0;
+                if (gestureUiActive) {
+                  gestureUiActive = false;
+                  setGestureHud(null);
+                }
               }
+            } else if (gestureUiActive) {
+              gestureUiActive = false;
+              setGestureHud(null);
             }
           } else if (gestureUiActive) {
             gestureHoldType = null;
+            gestureMissSince = 0;
             gestureUiActive = false;
             setGestureHud(null);
           }
         } else if (gestureUiActive || gestureHoldType) {
           gestureHoldType = null;
           gestureHoldStart = 0;
+          gestureMissSince = 0;
           gestureUiActive = false;
           setGestureHud(null);
         }
@@ -1478,7 +1493,10 @@ export default function TryOnStudioScreen({
             </button>
             <button
               type="button"
-              onClick={() => setShowGestureManual(true)}
+              onClick={() => {
+                setShowGestureManual(true);
+                showGestureManualRef.current = true;
+              }}
               className="glass-hud flex h-[34px] w-[30px] items-center justify-center rounded-xl font-mono-hud text-[11px] font-bold text-[#8E8E93] hover:border-[#CCFF00]/50 hover:text-[#CCFF00] transition-colors cursor-pointer select-none"
               title="Open Gesture Guide"
               aria-label="Open Gesture Guide"

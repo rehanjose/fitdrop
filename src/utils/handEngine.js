@@ -1,6 +1,7 @@
 /**
  * Singleton Google MediaPipe HandLandmarker (@mediapipe/tasks-vision) engine
- * plus hands-free gesture classifier for FitDrop Live AR Studio.
+ * plus rotation- & aspect-corrected hands-free gesture classifier for FitDrop Live AR Studio.
+ * Tuned for standing distance (1.2m–2.8m) and diverse hand sizes / body types.
  */
 
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
@@ -31,9 +32,10 @@ export async function preloadHandLandmarker() {
               },
               runningMode: 'VIDEO',
               numHands: 2,
-              minHandDetectionConfidence: 0.52,
-              minHandPresenceConfidence: 0.52,
-              minTrackingConfidence: 0.48,
+              // Balanced confidence + Pose-wrist anchoring below eliminates background/phantom detections
+              minHandDetectionConfidence: 0.5,
+              minHandPresenceConfidence: 0.5,
+              minTrackingConfidence: 0.45,
             });
             break;
           } catch (err) {
@@ -49,7 +51,7 @@ export async function preloadHandLandmarker() {
       }
       return handLandmarkerInstance;
     } catch (err) {
-      console.warn('HandLandmarker unavailable (falling back to pose-only gestures):', err);
+      console.warn('HandLandmarker unavailable:', err);
       handLoadPromise = null;
       return null;
     }
@@ -58,19 +60,48 @@ export async function preloadHandLandmarker() {
   return handLoadPromise;
 }
 
-const dist2D = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+/**
+ * Aspect-corrected 2D distance (MediaPipe normalized x/y is in 16:9 video coordinates;
+ * multiplying dx by videoAspect makes finger ratios accurate at any hand angle).
+ */
+const distAspect = (a, b, aspect) => Math.hypot((a.x - b.x) * aspect, a.y - b.y);
 
-function isFingerExtended(lm, tipIdx, pipIdx, mcpIdx) {
-  const wrist = lm[0];
-  const tipD = dist2D(lm[tipIdx], wrist);
-  const pipD = dist2D(lm[pipIdx], wrist);
-  const mcpD = dist2D(lm[mcpIdx], wrist);
-  return tipD > pipD * 1.12 && tipD > mcpD * 1.28;
+/**
+ * Computes cosine of angle at joint B (between vectors BA and BC) in aspect-corrected space.
+ * Straight finger -> cos close to -1 (angle ~180°); curled finger -> cos closer to +1.
+ */
+function jointStraightness(a, b, c, aspect) {
+  const bax = (a.x - b.x) * aspect;
+  const bay = a.y - b.y;
+  const bcx = (c.x - b.x) * aspect;
+  const bcy = c.y - b.y;
+  const lenA = Math.hypot(bax, bay);
+  const lenC = Math.hypot(bcx, bcy);
+  if (lenA < 1e-5 || lenC < 1e-5) return 0;
+  // Returns -1 (completely straight) to +1 (folded back)
+  return (bax * bcx + bay * bcy) / (lenA * lenC);
 }
 
-function isFingerCurled(lm, tipIdx, pipIdx) {
+function isFingerExtended(lm, tipIdx, dipIdx, pipIdx, mcpIdx, aspect) {
   const wrist = lm[0];
-  return dist2D(lm[tipIdx], wrist) < dist2D(lm[pipIdx], wrist) * 1.1;
+  const tipD = distAspect(lm[tipIdx], wrist, aspect);
+  const pipD = distAspect(lm[pipIdx], wrist, aspect);
+  const mcpD = distAspect(lm[mcpIdx], wrist, aspect);
+  const pipStraight = jointStraightness(lm[mcpIdx], lm[pipIdx], lm[tipIdx], aspect);
+  // Passes if clearly reaching beyond PIP & MCP OR straight joint geometry
+  return (
+    (tipD > pipD * 1.05 && tipD > mcpD * 1.14) ||
+    (pipStraight < -0.55 && tipD > pipD * 1.02)
+  );
+}
+
+function isFingerCurled(lm, tipIdx, pipIdx, mcpIdx, aspect) {
+  const wrist = lm[0];
+  const tipD = distAspect(lm[tipIdx], wrist, aspect);
+  const pipD = distAspect(lm[pipIdx], wrist, aspect);
+  const mcpD = distAspect(lm[mcpIdx], wrist, aspect);
+  const pipBend = jointStraightness(lm[mcpIdx], lm[pipIdx], lm[tipIdx], aspect);
+  return tipD < pipD * 1.08 || tipD < mcpD * 1.12 || pipBend > -0.15;
 }
 
 /**
@@ -79,116 +110,190 @@ function isFingerCurled(lm, tipIdx, pipIdx) {
  * and raw video x=1 is mirrored screen-LEFT (user's physical left hand).
  *
  * Returns null or:
- *  - { type: 'peace', label: 'PEACE SIGN • 3S CAPTURE', holdMs: 1000 }
- *  - { type: 'color', label: 'THUMBS UP • NEXT COLOR', holdMs: 800 }
- *  - { type: 'next',  label: 'NEXT TEE', holdMs: 800 }
- *  - { type: 'prev',  label: 'PREVIOUS TEE', holdMs: 800 }
+ *  - { type: 'peace', label: 'PEACE SIGN • 3S CAPTURE', holdMs: 950 }
+ *  - { type: 'color', label: 'THUMBS UP • NEXT COLOR', holdMs: 700 }
+ *  - { type: 'next',  label: 'RIGHT PALM • NEXT TEE', holdMs: 700 }
+ *  - { type: 'prev',  label: 'LEFT PALM • PREV TEE', holdMs: 700 }
  */
-export function classifyStudioGesture(handResult, poseLandmarks) {
-  const hands = handResult?.landmarks || [];
+export function classifyStudioGesture(handResult, poseLandmarks, videoAspect = 16 / 9) {
+  const rawHands = handResult?.landmarks || [];
+  const rawHandedness = handResult?.handedness || [];
+  if (rawHands.length === 0) return null;
 
   const leftShoulder = poseLandmarks?.[11];
   const rightShoulder = poseLandmarks?.[12];
+  const leftWrist = poseLandmarks?.[15];
+  const rightWrist = poseLandmarks?.[16];
+  const leftHip = poseLandmarks?.[23];
+  const rightHip = poseLandmarks?.[24];
+
   const shoulderY =
     leftShoulder && rightShoulder
       ? (leftShoulder.y + rightShoulder.y) * 0.5
-      : 0.45;
+      : 0.42;
   const shoulderMidX =
     leftShoulder && rightShoulder
       ? (leftShoulder.x + rightShoulder.x) * 0.5
       : 0.5;
+  const torsoH =
+    leftHip && rightHip && leftShoulder && rightShoulder
+      ? Math.max(0.16, (leftHip.y + rightHip.y) * 0.5 - shoulderY)
+      : 0.3;
+
+  // Filter out phantom/background hand detections and hands resting down at the user's sides:
+  // Every valid gesture hand must (1) have confident handedness, (2) be lifted above mid-torso,
+  // and (3) match the user's actual Pose left/right wrist when Pose is tracking!
+  const activeHeightCutoff = shoulderY + torsoH * 0.45;
+  const wristMatchRadius = torsoH * 0.65;
+
+  const hands = [];
+  for (let i = 0; i < rawHands.length; i++) {
+    const lm = rawHands[i];
+    if (!lm || lm.length < 21) continue;
+
+    // 1. Reject weak/hallucinated hand detections (curtains, hanging clothes, face)
+    const handScore = rawHandedness[i]?.[0]?.score ?? 1;
+    if (handScore < 0.55) continue;
+
+    const handWrist = lm[0];
+
+    // 2. Hand must actually be lifted (not hanging down by hips/waist)
+    if (handWrist.y > activeHeightCutoff && lm[9].y > activeHeightCutoff) continue;
+
+    // 3. Cross-verify against Pose wrists so background objects never trigger gestures
+    if (leftWrist && rightWrist) {
+      const dLeft = distAspect(handWrist, leftWrist, videoAspect);
+      const dRight = distAspect(handWrist, rightWrist, videoAspect);
+      const nearLeft = (leftWrist.visibility ?? 1) > 0.35 && dLeft < wristMatchRadius;
+      const nearRight = (rightWrist.visibility ?? 1) > 0.35 && dRight < wristMatchRadius;
+      if (!nearLeft && !nearRight) continue;
+
+      // Also verify the matched real Pose wrist is lifted above lower torso
+      const matchedPoseWrist = dRight <= dLeft ? rightWrist : leftWrist;
+      if (matchedPoseWrist.y > shoulderY + torsoH * 0.55) continue;
+
+      hands.push({
+        lm,
+        side: dRight <= dLeft ? 'right' : 'left',
+      });
+    } else {
+      hands.push({
+        lm,
+        side: handWrist.x < shoulderMidX ? 'right' : 'left',
+      });
+    }
+  }
+
+  if (hands.length === 0) return null;
 
   // 1. Highest priority: Peace Sign (✌️) on either hand -> 3-2-1 Look Card Capture
-  for (const lm of hands) {
-    if (!lm || lm.length < 21) continue;
-    const indexUp = isFingerExtended(lm, 8, 6, 5);
-    const middleUp = isFingerExtended(lm, 12, 10, 9);
-    const ringCurled = isFingerCurled(lm, 16, 14);
-    const pinkyCurled = isFingerCurled(lm, 20, 18);
+  for (const { lm } of hands) {
+    const indexUp = isFingerExtended(lm, 8, 7, 6, 5, videoAspect);
+    const middleUp = isFingerExtended(lm, 12, 11, 10, 9, videoAspect);
+    const ringCurled = isFingerCurled(lm, 16, 14, 13, videoAspect);
+    const pinkyCurled = isFingerCurled(lm, 20, 18, 17, videoAspect);
 
     if (indexUp && middleUp && ringCurled && pinkyCurled) {
-      const knuckleSpan = Math.max(0.01, dist2D(lm[5], lm[9]));
-      const vSpread = dist2D(lm[8], lm[12]);
-      // Ensure index & middle tips are upright & visibly separated in a V-sign
-      if (vSpread > knuckleSpan * 0.65 && lm[8].y < lm[5].y && lm[12].y < lm[9].y) {
+      const knuckleSpan = Math.max(0.01, distAspect(lm[5], lm[9], videoAspect));
+      const vSpread = distAspect(lm[8], lm[12], videoAspect);
+      if (vSpread > knuckleSpan * 0.55 && lm[8].y < lm[5].y && lm[12].y < lm[9].y) {
         return {
           type: 'peace',
           label: 'PEACE SIGN • CAPTURE',
-          holdMs: 1000,
+          holdMs: 950,
         };
       }
     }
   }
 
-  // 1b. Thumbs Up (👍) on either hand -> Cycle Color Variant
-  for (const lm of hands) {
-    if (!lm || lm.length < 21) continue;
-    const indexCurled = isFingerCurled(lm, 8, 6);
-    const middleCurled = isFingerCurled(lm, 12, 10);
-    const ringCurled = isFingerCurled(lm, 16, 14);
-    const pinkyCurled = isFingerCurled(lm, 20, 18);
+  // 2. Thumbs Up (👍) on either hand -> Cycle Color Variant
+  // Works reliably for sideways, angled, or front-facing fists across all hand sizes.
+  for (const { lm } of hands) {
+    const indexUp = isFingerExtended(lm, 8, 7, 6, 5, videoAspect);
+    const middleUp = isFingerExtended(lm, 12, 11, 10, 9, videoAspect);
+    const ringUp = isFingerExtended(lm, 16, 15, 14, 13, videoAspect);
+    const pinkyUp = isFingerExtended(lm, 20, 19, 18, 17, videoAspect);
 
-    if (indexCurled && middleCurled && ringCurled && pinkyCurled) {
-      const palmScale = Math.max(0.02, dist2D(lm[0], lm[9]));
+    const curledCount =
+      (isFingerCurled(lm, 8, 6, 5, videoAspect) ? 1 : 0) +
+      (isFingerCurled(lm, 12, 10, 9, videoAspect) ? 1 : 0) +
+      (isFingerCurled(lm, 16, 14, 13, videoAspect) ? 1 : 0) +
+      (isFingerCurled(lm, 20, 18, 17, videoAspect) ? 1 : 0);
+
+    // Fist closed: at least 3 fingers curled and neither index nor middle standing tall
+    if (curledCount >= 3 && !indexUp && !middleUp && !(ringUp && pinkyUp)) {
+      const palmScale = Math.max(0.025, distAspect(lm[0], lm[9], videoAspect));
       const thumbTip = lm[4];
       const thumbIp = lm[3];
       const thumbMcp = lm[2];
       const indexMcp = lm[5];
+      const middleMcp = lm[9];
 
+      const highestFingerRef = Math.min(indexMcp.y, middleMcp.y, lm[6].y);
       const thumbPointingUp =
-        thumbTip.y < thumbIp.y - palmScale * 0.08 &&
-        thumbIp.y < thumbMcp.y &&
-        thumbTip.y < indexMcp.y - palmScale * 0.12;
-      const thumbExtended = dist2D(thumbTip, lm[17]) > dist2D(thumbMcp, lm[17]) * 1.12;
+        thumbTip.y < thumbIp.y - palmScale * 0.03 &&
+        thumbIp.y < thumbMcp.y + palmScale * 0.04 &&
+        thumbTip.y < highestFingerRef - palmScale * 0.03;
+      const thumbLength = distAspect(thumbTip, thumbMcp, videoAspect);
+      const thumbClearOfPalm = distAspect(thumbTip, indexMcp, videoAspect) > palmScale * 0.32;
 
-      if (thumbPointingUp && thumbExtended) {
+      if (thumbPointingUp && thumbLength > palmScale * 0.28 && thumbClearOfPalm) {
         return {
           type: 'color',
           label: 'THUMBS UP • NEXT COLOR',
-          holdMs: 800,
+          holdMs: 700,
         };
       }
     }
   }
 
-  // 2. HandLandmarker ONLY: Intentional Open Palm raised above shoulder OR Point Left/Right
-  // (No pose-only wrist fallback, so casually raising a hand never misfires!)
+  // 3. Intentional Open Palm (Right = Next, Left = Previous) OR Horizontal Point
+  // Accepts chest-to-above-shoulder height so taller/shorter users don't have to over-reach.
   let detectedRight = false;
   let detectedLeft = false;
 
-  for (const lm of hands) {
-    if (!lm || lm.length < 21) continue;
+  for (const { lm, side } of hands) {
     const wrist = lm[0];
-    const indexUp = isFingerExtended(lm, 8, 6, 5);
-    const middleUp = isFingerExtended(lm, 12, 10, 9);
-    const ringUp = isFingerExtended(lm, 16, 14, 13);
-    const pinkyUp = isFingerExtended(lm, 20, 18, 17);
+    const indexUp = isFingerExtended(lm, 8, 7, 6, 5, videoAspect);
+    const middleUp = isFingerExtended(lm, 12, 11, 10, 9, videoAspect);
+    const ringUp = isFingerExtended(lm, 16, 15, 14, 13, videoAspect);
+    const pinkyUp = isFingerExtended(lm, 20, 19, 18, 17, videoAspect);
 
-    // Point Right / Left (index extended, other 3 curled, clear horizontal point)
+    // Point Right / Left (index extended, middle & ring curled, clear horizontal point)
     if (indexUp && !middleUp && !ringUp && !pinkyUp) {
-      const dx = lm[8].x - lm[5].x;
+      const dx = (lm[8].x - lm[5].x) * videoAspect;
       const dy = Math.abs(lm[8].y - lm[5].y);
-      if (Math.abs(dx) > 0.055 && Math.abs(dx) > dy * 1.25) {
-        // Mirrored video: dx < 0 points to user's right (screen-right) -> NEXT
+      const palmScale = Math.max(0.025, distAspect(lm[0], lm[9], videoAspect));
+      if (Math.abs(dx) > palmScale * 0.55 && Math.abs(dx) > dy * 1.15) {
         if (dx < 0) {
-          return { type: 'next', label: 'POINT RIGHT • NEXT TEE', holdMs: 800 };
+          return { type: 'next', label: 'POINT RIGHT • NEXT TEE', holdMs: 700 };
         }
-        return { type: 'prev', label: 'POINT LEFT • PREV TEE', holdMs: 800 };
+        return { type: 'prev', label: 'POINT LEFT • PREV TEE', holdMs: 700 };
       }
     }
 
-    // Intentional Open Palm: all 4 fingers clearly extended & upright (tips well above knuckles)
-    // AND hand raised above shoulder level
-    const palmUpright =
-      lm[8].y < lm[5].y &&
-      lm[12].y < lm[9].y &&
-      lm[16].y < lm[13].y &&
-      lm[20].y < lm[17].y;
-    const openPalm = indexUp && middleUp && ringUp && pinkyUp && palmUpright;
+    // Intentional Open Palm:
+    // At least 3 of 4 fingers extended (including index + middle + at least ring or pinky, so it's never Peace Sign)
+    // AND fingers clearly pointing upward (tips above knuckles and above wrist)
+    const extendedCount =
+      (indexUp ? 1 : 0) + (middleUp ? 1 : 0) + (ringUp ? 1 : 0) + (pinkyUp ? 1 : 0);
+    const tipsAboveKnuckles =
+      (lm[8].y < lm[5].y ? 1 : 0) +
+      (lm[12].y < lm[9].y ? 1 : 0) +
+      (lm[16].y < lm[13].y ? 1 : 0) +
+      (lm[20].y < lm[17].y ? 1 : 0);
 
-    if (openPalm && wrist.y < shoulderY + 0.02) {
-      // Raw video x < shoulderMidX is screen-right (user's physical right hand)
-      if (wrist.x < shoulderMidX) {
+    const openPalm =
+      extendedCount >= 3 &&
+      (ringUp || pinkyUp) &&
+      tipsAboveKnuckles >= 3 &&
+      lm[12].y < wrist.y - 0.03;
+
+    // Comfortable height zone: anywhere from upper chest up above head (fingertips above mid-chest)
+    const inActiveZone = lm[12].y < shoulderY + torsoH * 0.32;
+
+    if (openPalm && inActiveZone) {
+      if (side === 'right') {
         detectedRight = true;
       } else {
         detectedLeft = true;
@@ -197,10 +302,10 @@ export function classifyStudioGesture(handResult, poseLandmarks) {
   }
 
   if (detectedRight && !detectedLeft) {
-    return { type: 'next', label: 'RIGHT PALM • NEXT TEE', holdMs: 800 };
+    return { type: 'next', label: 'RIGHT PALM • NEXT TEE', holdMs: 700 };
   }
   if (detectedLeft && !detectedRight) {
-    return { type: 'prev', label: 'LEFT PALM • PREV TEE', holdMs: 800 };
+    return { type: 'prev', label: 'LEFT PALM • PREV TEE', holdMs: 700 };
   }
 
   return null;
