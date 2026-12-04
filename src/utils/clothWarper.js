@@ -311,6 +311,7 @@ export function drawWarpedGarment(mainCtx, img, quad, options = {}) {
     videoTransform = null,
     personMask = null,
     isOversized = false,
+    isSleeveless = false,
     enableWrinklePhysics = true,
     bodyProfile = 'masculine', // 'feminine' | 'masculine'
     backImg = null, // Clean plain-cotton back/side texture for seamless 3D cross-fade
@@ -436,7 +437,7 @@ export function drawWarpedGarment(mainCtx, img, quad, options = {}) {
       const sleeveVert = smoothstep(0.62, 0.34, v);
       const sleeveMask = sleeveHoriz * sleeveVert;
 
-      if (sleeveMask > 0.001) {
+      if (!isSleeveless && sleeveMask > 0.001) {
         if (Math.abs(sleeveDelta) > 0.015) {
           // Anchor pivot right at the top shoulder joint (pivotV = 0.10) so raising arms lifts
           // the sleeve cleanly WITHOUT pulling the shoulder seam off the top of the shoulder!
@@ -501,7 +502,7 @@ export function drawWarpedGarment(mainCtx, img, quad, options = {}) {
       y += rightY * (cylWrapShift - farSideCompress);
 
       // Smoothly tuck outer flat-sleeve UV margins as torso rotates into side profile (zero pop!)
-      const sideCrop = Math.min(0.16, sideBlend * 0.16);
+      const sideCrop = isSleeveless ? 0 : Math.min(0.16, sideBlend * 0.16);
       const srcU = sideCrop + u * (1 - sideCrop * 2);
 
       row.push({ sx: srcU * imgW, sy: v * imgH, dx: x, dy: y, u, v });
@@ -516,7 +517,7 @@ export function drawWarpedGarment(mainCtx, img, quad, options = {}) {
 
     ctx.save();
     ctx.globalAlpha = alpha;
-    const sideCrop = Math.min(0.16, sideBlend * 0.16);
+    const sideCrop = isSleeveless ? 0 : Math.min(0.16, sideBlend * 0.16);
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
         const p00 = grid[r][c];

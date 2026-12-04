@@ -54,8 +54,10 @@ export default function TryOnStudioScreen({
 
   const activeTee = wardrobe.find((t) => t.id === activeTeeId) || wardrobe[0];
   const activeTeeIsDemoRef = useRef(Boolean(activeTee?.isDemo));
+  const activeTeeIsSleevelessRef = useRef(Boolean(activeTee?.isSleeveless));
   useEffect(() => {
     activeTeeIsDemoRef.current = Boolean(activeTee?.isDemo);
+    activeTeeIsSleevelessRef.current = Boolean(activeTee?.isSleeveless);
   }, [activeTee]);
   const isCustomQueue = queueTees.length > 0;
   const stripTees = isCustomQueue ? queueTees : wardrobe;
@@ -836,11 +838,24 @@ export default function TryOnStudioScreen({
           const activeBodyProfile =
             profMode === 'auto' ? cal.detectedProfile : profMode;
           const isFeminineFit = activeBodyProfile === 'feminine';
+          const isSleevelessGarment = activeTeeIsSleevelessRef.current;
 
-          // Adaptive half-widths tailored to Women's vs. Men's silhouette
-          const shoulderWidthMult = isFeminineFit ? 1.96 : 2.10;
+          // Adaptive half-widths:
+          // - Sleeved T-shirts (including all 5 demo tees): 1.96x / 2.10x to include left & right sleeves
+          // - Sleeveless tops / tank tops / basketball jerseys: 1.16x / 1.24x strictly over torso (arms stay free!)
+          const shoulderWidthMult = isSleevelessGarment
+            ? isFeminineFit
+              ? 1.16
+              : 1.24
+            : isFeminineFit
+            ? 1.96
+            : 2.10;
           const topHalfW = ellipticalTopW * 0.5 * shoulderWidthMult * fitPreset.w * wS;
-          const naturalHemWidth = isFeminineFit
+          const naturalHemWidth = isSleevelessGarment
+            ? isFeminineFit
+              ? Math.max(ellipticalBotW * 1.24, ellipticalTopW * 1.16)
+              : Math.max(ellipticalBotW * 1.26, ellipticalTopW * 1.18)
+            : isFeminineFit
             ? Math.max(ellipticalBotW * 2.18, ellipticalTopW * 1.88)
             : Math.max(ellipticalBotW * 2.02, ellipticalTopW * 1.86);
           const botHalfW = naturalHemWidth * 0.5 * (fitPreset.hipRatio || fitPreset.w) * wS;
@@ -880,13 +895,25 @@ export default function TryOnStudioScreen({
           const isOversizedFit = fitPreset.id === 'oversized';
           const isCustomUploadedTee = !activeTeeIsDemoRef.current;
           const turnRaiseBlend = Math.max(smooth.backBlend, smooth.sideBlend);
-          const frontCollarRaise = isOversizedFit ? -0.215 : -0.205;
+          const frontCollarRaise = isSleevelessGarment
+            ? -0.19
+            : isOversizedFit
+            ? -0.215
+            : -0.205;
           // Uploaded custom back photos: balanced midpoint lift so collar sits cleanly at the base of the neck
           // (never dropping below shoulders and never climbing up onto the back of the head!)
-          const targetBackRaise = isCustomUploadedTee ? -0.30 : -0.25;
+          const targetBackRaise = isSleevelessGarment
+            ? -0.24
+            : isCustomUploadedTee
+            ? -0.30
+            : -0.25;
           const backCollarRaise = lerp(-0.25, targetBackRaise, smooth.backBlend);
           const collarRaise = lerp(frontCollarRaise, backCollarRaise, turnRaiseBlend);
-          const targetBackMaxUp = isCustomUploadedTee ? 0.68 : 0.72;
+          const targetBackMaxUp = isSleevelessGarment
+            ? 0.64
+            : isCustomUploadedTee
+            ? 0.68
+            : 0.72;
           const maxUpMult = lerp(
             isOversizedFit ? 0.60 : 0.58,
             lerp(0.72, targetBackMaxUp, smooth.backBlend),
@@ -895,10 +922,10 @@ export default function TryOnStudioScreen({
           const maxUpwardCollar =
             noseToShoulderY > 15
               ? -noseToShoulderY * maxUpMult
-              : -torsoHeight * lerp(0.22, lerp(0.27, isCustomUploadedTee ? 0.31 : 0.27, smooth.backBlend), turnRaiseBlend);
+              : -torsoHeight * lerp(0.22, lerp(0.27, isCustomUploadedTee && !isSleevelessGarment ? 0.31 : 0.27, smooth.backBlend), turnRaiseBlend);
           const rawTopShift = torsoHeight * (collarRaise + cOff);
           const topShift = Math.max(maxUpwardCollar, rawTopShift);
-          const customBackBotLift = isCustomUploadedTee ? -0.03 * smooth.backBlend : 0;
+          const customBackBotLift = isCustomUploadedTee && !isSleevelessGarment ? -0.03 * smooth.backBlend : 0;
           const botShift = torsoHeight * (1.28 * fitPreset.h * lS - 0.14 + cOff + customBackBotLift);
 
           // Compute live arm lift using BOTH elbow & wrist so raising hands ALWAYS lifts sleeves & hem
@@ -1208,6 +1235,7 @@ export default function TryOnStudioScreen({
               videoTransform: vTransform,
               personMask: latestPersonMask,
               isOversized: controlsRef.current.fitPreset?.id === 'oversized',
+              isSleeveless: activeTeeIsSleevelessRef.current,
               enableWrinklePhysics: controlsRef.current.enableWrinklePhysics,
               bodyProfile: activeBodyProfile,
               backImg: backOrSideImg,

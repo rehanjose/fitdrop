@@ -399,9 +399,10 @@ export async function generatePlainBackCutout(frontPngUrl) {
  * Post-processes user-uploaded T-shirt cutouts to automatically remove:
  * 1. Protruding hanger hooks sticking above the collar
  * 2. Hands/fingers gripping the shoulders or outer edges when holding a T-shirt up for a photo
+ *    (skipped on clean studio/mockup backdrops or when the garment itself has peach/orange/tan accents!)
  * Then re-trims transparent bounds so the garment is perfectly centered.
  */
-async function cleanUploadedGarmentCutout(dataUrl) {
+async function cleanUploadedGarmentCutout(dataUrl, isStudioBackdrop = false) {
   const trimmedUrl = await trimTransparentBounds(dataUrl);
   const img = await loadImage(trimmedUrl);
   const w = img.width;
@@ -431,7 +432,8 @@ async function cleanUploadedGarmentCutout(dataUrl) {
     }
   }
 
-  // 2. Check if the T-shirt's own base fabric is skin-colored (avoid erasing peach/tan tees!)
+  // 2. Check if the garment contains peach/orange/tan fabric or graphic accents anywhere on the torso
+  //    (prevents erasing orange V-neck collars, basketball jersey trim, or tan prints!)
   const isSkinRGB = (r, g, b) => {
     const py = 0.299 * r + 0.587 * g + 0.114 * b;
     const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
@@ -442,8 +444,8 @@ async function cleanUploadedGarmentCutout(dataUrl) {
   let fabricSamples = 0;
   let fabricSkinHits = 0;
   const step = Math.max(2, Math.floor(Math.min(w, h) / 60));
-  for (let y = Math.floor(h * 0.42); y < Math.floor(h * 0.78); y += step) {
-    for (let x = Math.floor(w * 0.32); x < Math.floor(w * 0.68); x += step) {
+  for (let y = Math.floor(h * 0.44); y < Math.floor(h * 0.9); y += step) {
+    for (let x = Math.floor(w * 0.1); x < Math.floor(w * 0.9); x += step) {
       const idx = (y * w + x) * 4;
       if (data[idx + 3] > 200) {
         fabricSamples++;
@@ -451,10 +453,11 @@ async function cleanUploadedGarmentCutout(dataUrl) {
       }
     }
   }
-  const teeItselfIsSkinToned = fabricSamples > 0 && fabricSkinHits / fabricSamples > 0.35;
+  // Skip hand-erasure on clean studio mockups OR whenever the lower garment contains > 6% warm peach/orange/tan pixels
+  const teeHasWarmTrim = fabricSamples > 0 && fabricSkinHits / fabricSamples > 0.06;
 
-  // 3. If tee is NOT skin-toned, flood-remove boundary-connected hands/fingers holding the shoulders/edges
-  if (!teeItselfIsSkinToned) {
+  // 3. Only on non-studio photos without warm trim, flood-remove boundary-connected hands holding edges
+  if (!isStudioBackdrop && !teeHasWarmTrim) {
     const visited = new Uint8Array(w * h);
     const queue = new Int32Array(w * h);
     let head = 0;
@@ -1204,10 +1207,11 @@ export async function processGarmentImage(imageSrc, mode = 'ai', onProgress) {
   }
 
   // CASE 2: FLAT-LAY ON STUDIO/PLAIN BACKGROUND -> Full-res crisp cutout + UI-element removal!
-  if (!modelLandmarks && (mode === 'instant' || (await hasCleanUniformBackground(imageSrc)))) {
+  const isCleanStudio = !modelLandmarks && (await hasCleanUniformBackground(imageSrc));
+  if (!modelLandmarks && (mode === 'instant' || isCleanStudio)) {
     onProgress?.(25, 'Flat-lay studio photo detected — crisp full-res cutout...');
     const rawStudio = await instantLightBgCutout(imageSrc, onProgress, false);
-    const cleaned = await cleanUploadedGarmentCutout(rawStudio);
+    const cleaned = await cleanUploadedGarmentCutout(rawStudio, isCleanStudio);
     onProgress?.(100, 'Crisp full-res cutout ready');
     return cleaned;
   }
@@ -1272,6 +1276,73 @@ export async function processGarmentImage(imageSrc, mode = 'ai', onProgress) {
   const cleaned = await cleanUploadedGarmentCutout(rawCutout);
   onProgress?.(100, 'Ready for live try-on');
   return cleaned;
+}
+
+/**
+ * Analyzes a trimmed garment cutout PNG to detect whether it is SLEEVELESS
+ * (tank top / basketball jersey / vest) vs. a sleeved T-shirt.
+ * Sleeved tees are 1.30x–2.10x wider in the upper sleeve band (y: 12%..42%) than in the
+ * lower torso (y: 55%..88%), whereas sleeveless tops have inward-curved armholes (ratio <= 1.14)
+ * and a narrow tall silhouette (w/h <= 0.84).
+ */
+export async function detectIsSleevelessGarment(dataUrl) {
+  try {
+    if (!dataUrl) return false;
+    const img = await loadImage(dataUrl);
+    const w = img.width;
+    const h = img.height;
+    if (w < 30 || h < 30) return false;
+
+    const aspect = w / h;
+    if (aspect > 0.86) return false;
+
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    const measureRowWidth = (y) => {
+      let lx = -1;
+      let rx = -1;
+      for (let x = 0; x < w; x++) {
+        if (data[(y * w + x) * 4 + 3] > 60) {
+          lx = x;
+          break;
+        }
+      }
+      if (lx < 0) return 0;
+      for (let x = w - 1; x >= lx; x--) {
+        if (data[(y * w + x) * 4 + 3] > 60) {
+          rx = x;
+          break;
+        }
+      }
+      return rx - lx + 1;
+    };
+
+    let upperMaxW = 0;
+    for (let y = Math.floor(h * 0.12); y < Math.floor(h * 0.42); y += 2) {
+      const rw = measureRowWidth(y);
+      if (rw > upperMaxW) upperMaxW = rw;
+    }
+
+    const lowerWidths = [];
+    for (let y = Math.floor(h * 0.55); y < Math.floor(h * 0.88); y += 2) {
+      const rw = measureRowWidth(y);
+      if (rw > 0) lowerWidths.push(rw);
+    }
+    if (lowerWidths.length < 5) return false;
+    lowerWidths.sort((a, b) => a - b);
+    const lowerMedW = lowerWidths[Math.floor(lowerWidths.length * 0.5)];
+    if (lowerMedW <= 0) return false;
+
+    const upperToLowerRatio = upperMaxW / lowerMedW;
+    return upperToLowerRatio <= 1.15;
+  } catch {
+    return false;
+  }
 }
 
 /**

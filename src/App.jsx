@@ -5,6 +5,7 @@ import {
   generatePlainBackCutout,
   classifyGarmentPhotoAngle,
   mirrorImageHorizontally,
+  detectIsSleevelessGarment,
 } from './utils/cutoutEngine';
 import { preloadPoseLandmarker, subscribePoseStatus } from './utils/poseEngine';
 import { warmupClothParser } from './utils/garmentExtractor';
@@ -456,17 +457,19 @@ export default function App() {
       }
 
       const angleCount = [processedFront, processedBack, processedLeft, processedRight].filter(Boolean).length;
+      const isSleeveless = await detectIsSleevelessGarment(processedFront);
       const customCount = wardrobe.filter((t) => !t.isDemo).length + 1;
       const newTee = {
         id: `custom-tee-${Date.now()}`,
-        name: teeName.trim() || `Uploaded Tee #${customCount}`,
-        tag: angleCount >= 3 ? '360° MULTI-VIEW' : 'RECONSTRUCTED',
+        name: teeName.trim() || `Uploaded ${isSleeveless ? 'Top' : 'Tee'} #${customCount}`,
+        tag: isSleeveless ? 'SLEEVELESS' : angleCount >= 3 ? '360° MULTI-VIEW' : 'RECONSTRUCTED',
         defaultFit: 'regular',
         frontUrl: processedFront,
         backUrl: processedBack,
         leftSideUrl: processedLeft,
         rightSideUrl: processedRight,
         isDemo: false,
+        isSleeveless,
       };
 
       setWardrobe((prev) => [newTee, ...prev]);
